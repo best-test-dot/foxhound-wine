@@ -7,7 +7,7 @@ things break. Each is listed with the symptom it caused, so you can tell whether
 still applies to your build.
 
 Measured on a laptop: **NVIDIA RTX 5080 Laptop (16 GB)**, 32 GB RAM, NVIDIA 620.73.04,
-CachyOS, Proton Experimental (11.0-2026...), Series X profile, 1440p.
+CachyOS, Proton Experimental (11.0), Series X profile, 1440p.
 
 | | before these changes | after |
 |---|---|---|
