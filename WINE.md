@@ -6,8 +6,8 @@ NVIDIA driver. On Linux the same D3D12 goes through **vkd3d-proton → Vulkan**,
 things break. Each is listed with the symptom it caused, so you can tell whether it
 still applies to your build.
 
-Measured on: Ryzen 9 9955HX3D, 32 GB RAM, **RTX 5080 Laptop 16 GB**, NVIDIA 620.73.04,
-CachyOS, Proton Experimental (11.0-20261123b), Series X profile, 1440p.
+Measured on a laptop: **NVIDIA RTX 5080 Laptop (16 GB)**, 32 GB RAM, NVIDIA 620.73.04,
+CachyOS, Proton Experimental (11.0-2026...), Series X profile, 1440p.
 
 | | before these changes | after |
 |---|---|---|
