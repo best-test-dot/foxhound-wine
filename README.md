@@ -429,6 +429,9 @@ checks the asset policy.
 A tree of other people's work with more on top. This repository starts from one commit; the history of the work
 before it is in the projects named here, whose authors wrote most of this code.
 
+- **[best-test-dot](https://github.com/best-test-dot)**: this fork — the Linux/Wine port, the launcher, and the
+  runs behind [FINDINGS.md](FINDINGS.md) (upload heaps in VRAM, the address folding, texture catch-up).
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)**: the base this fork is taken from.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the loader, the runtime
   services, the Direct3D 12 back end and the shader recompiler.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** and the people whose pull requests it carries.
