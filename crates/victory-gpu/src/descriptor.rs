@@ -2102,6 +2102,13 @@ mod tests {
         if !inline() {
             return;
         }
+        // This is what folding does: the first element moves into the address, so views
+        // that differ only in it make one shape. It is off by default here — vkd3d-proton's
+        // host views need the address on an element of their copy, and with it on,
+        // characters lost the skin of their heads at a distance (see normal_placed).
+        if std::env::var("VICTORY_PLACED_FOLD").as_deref() != Ok("1") {
+            return;
+        }
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
