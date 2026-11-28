@@ -32,16 +32,47 @@ Frame rates are the layer's own count, in the same corner of the prologue unless
 ## The configuration that works
 
 ```bash
-VICTORY_TEXSPK_PASS_MS=8 VICTORY_PASSES_HOT=1   # from pre.5's own script
-VICTORY_TEXTURE_STAGE_MS=48                    # more texture bytes per frame
+VKD3D_CONFIG=descriptor_heap,no_upload_hvv     # THE one that matters — see below
+VICTORY_TEXSPK_PASS_MS=8 VICTORY_PASSES_HOT=1  # from pre.5's own script
+VICTORY_TEXTURE_CATCHUP=1                      # the Windows script has 0; see below
+VICTORY_TEXTURE_STAGE_MS=48                    # 60 MB of texture bytes a frame instead of ~34
 VICTORY_RIPE_BLOCKS=1                          # not 0: 0 gives rainbow textures under Wine
 VICTORY_WINDOW_KB=256 VICTORY_WINDOW_TAILS=1   # finer memory windows: ~3 GB less host memory
 ```
 plus the Wine prerequisites in [WINE.md](WINE.md) (Microsoft's `d3dcompiler_47`, `VICTORY_PIPELINE_WAIT_MS=0`,
 logging to a file) and the two patches in this fork (single-latch DXIL, no address folding in placed views).
 
-Result: **15–28 fps in the opening**, faces on side characters and guards, ~19 GB of real memory
-footprint (Pss, not RSS — see below), and no swap after the first minutes.
+Result: **29–31 fps in the opening and the story scenes, faces drawn, textures loading almost at
+once, no stalls**, ~19 GB of real memory footprint (Pss, not RSS — see below).
+
+### `no_upload_hvv` — the single biggest find
+
+vkd3d-proton puts **upload heaps in the card's own memory** where resizable BAR allows it
+(`DEVICE_LOCAL | HOST_COHERENT`), and **the layer does not see them in its accounting**. On a
+16 GB card the consequences snowballed:
+
+1. the layer thought it had room and kept admitting textures;
+2. the card filled to 15.5 GB, and vkd3d fell back to system memory **40,084 times in one run**;
+3. render targets and textures ended up in RAM, so the card **wrote 24 GB/s across PCIe** and sat
+   at 100 % "busy" with 1 % memory throughput and 63 W — stalled, not computing: the **2–3 fps
+   spikes**;
+4. the characters' skin textures never reached the card, so **heads had no faces**.
+
+With `no_upload_hvv` (upload heaps stay in RAM, where they belong — the CPU writes them): **no
+fallbacks, 13.2 GB in use after long play, the card at 88 % and 112 W doing real work, faces
+drawn, spikes gone.** If you take one thing from this document, take this one.
+
+### `VICTORY_TEXTURE_CATCHUP=1`
+
+The Windows script sets it to 0. With 0 a backlog gets the plain per-frame budget; with 1 it gets
+**three times the bytes and the time until it drains**. On Wine it took the open map from blocky,
+half-loaded surfaces to fully textured ones almost at once.
+
+Do **not** set `VICTORY_TEXTURE_ROOM_PERCENT` or `VICTORY_VRAM_BUDGET_MB` once upload heaps are in
+RAM — there is room, and capping textures only makes them wait (measured: 0 fallbacks and 11 GB in
+use without either).
+
+
 
 ## Do not use these under Wine
 
@@ -88,19 +119,36 @@ real shared footprint was **6.4 GB** (`smaps_rollup`'s `Pss_Shmem`), and 28–30
 **19.3 GB** of Pss. `prace/sber-pamet.sh` in the working tree samples Pss, the zram figures and
 `vmstat`; use something like it before believing a memory number.
 
-## Still unexplained
+## Two problems that looked like one
 
-**Story characters have no head skin.** Lucia and the other main characters render eyes, teeth,
-hair and (sometimes) a nose, but not the skin of the head and neck; side characters and guards are
-fine. This is **not** the `0x1c8` method, not the mips, not VRAM, not the memory budget, not the
-texture queue and not the descriptor heap — each was ruled out by a run. It is also present in
-0.2.0-pre.2, so it predates the `normal_placed` regression fixed in `aac8377`.
+**Heads without faces** was chased for a day as a texture or pipeline bug. It was neither: the
+card was full of upload heaps, so the skin textures never reached it (see `no_upload_hvv` above).
+Once they had room, the faces appeared.
 
-What the render-target capture did show (`VICTORY_CAPTURE` + `VICTORY_DUMP_TARGETS`: the head's
-depth, normals and character mask are correct in the G-buffer, while the base-colour target holds a
-dark value): the geometry and the skinning are fine, so the skin's pixels are either shaded wrongly
-or not drawn at all. The frame's op list shows no unexpected dropped draws. The captures are the
-place to continue from.
+Two things that did look like it and were not:
+
+- **Address folding in placed views** (`aac8377`): upstream's fix for shapes of placed views growing
+  without end also moved a buffer view's first element into its address. Under vkd3d-proton that
+  address need not suit the host's view ("buffer view not on an element of its host copy"), and
+  characters lost the skin of their heads **at a distance** while keeping it close up. With the
+  fold off (`VICTORY_PLACED_FOLD=1` turns it back on) and the padding words still cleared, the
+  shapes stay few (27,000 after 3 minutes, ~8 MB, and slowing).
+- **The `0x1c8` pipeline method**: 11,041 pipelines were built from it and the title bound **6**,
+  all `POSITION COLOR TEXCOORD` UI ones. Not the way to anything.
+
+## Still open
+
+- **Dark skin in shadow.** Some faces are drawn but very dark — in the bar under direct light they
+  are right, outside in shade they are not. The layer leaves out the title's ray-tracing passes
+  ("shades ray-tracing hits without BVH, left out", 600–900 draws a frame) and replaces them with an
+  estimate (`VICTORY_AMBIENT*`). Missing bounce light is the likely cause.
+- **CPU-bound frames.** With the bus stall gone, preparing a submission costs ~70 ms a frame, of
+  which ~48 ms is copying the title's memory into the card's copies. That is the layer's original
+  work, and it is what now holds the frame rate and how fast the world streams in.
+- **A rare `device removed` (`0x887A0005`)** — a handful of times in a day of runs, always
+  recoverable, cause not yet found.
+- **A new build's first cutscene can be black** while its pipelines are made (the vkd3d shader cache
+  is per configuration); the second scene is fine and later runs are fine.
 
 ## A note on judging a build
 

@@ -54,8 +54,12 @@ export VICTORY_UPLOAD_AHEAD=1 VICTORY_SHOW_AFTER=1 VICTORY_MAP_THREADS=1
 export VICTORY_WC_NO_BACK=1 VICTORY_WC_NO_BACK_MIN_KB=1024
 export VICTORY_SOFT_VIEWS=copies
 # RIPE_BLOCKS=1: with 0 (the Windows script's old value) textures came out in rainbow colours under Wine
-export VICTORY_TEXTURE_POOL=1 VICTORY_RIPE_BLOCKS="${VICTORY_RIPE_BLOCKS:-1}" VICTORY_TEXTURE_NO_WAIT=1 VICTORY_TEXTURE_CATCHUP=0
-export VICTORY_TEXTURE_STAGE_MS=16 VICTORY_LEVELS_ON_DEMAND=0
+# TEXTURE_CATCHUP=1 (the Windows script has 0): a backlog gets three times the bytes and time until it
+# drains; on Wine with no_upload_hvv it took the open map from blocky, half-loaded surfaces to 29 fps with faces.
+export VICTORY_TEXTURE_POOL=1 VICTORY_RIPE_BLOCKS="${VICTORY_RIPE_BLOCKS:-1}" VICTORY_TEXTURE_NO_WAIT=1 VICTORY_TEXTURE_CATCHUP=1
+# STAGE_MS=48 (Windows script: 16): the texture pass may take up to 48 ms a frame, 60 MB instead of ~34
+# (2026-11-28). LEVELS_ON_DEMAND=1 turns off held levels and has no tiles to give on vkd3d: 2.8 fps.
+export VICTORY_TEXTURE_STAGE_MS="${VICTORY_TEXTURE_STAGE_MS:-48}" VICTORY_LEVELS_ON_DEMAND=0
 export VICTORY_PRELUDE_UPLOADS=1 VICTORY_SHOW_NEW_LATER=1 VICTORY_POOL_SMALL=0 VICTORY_TABLED_REREAD=1
 export VICTORY_QUEUE_HOST_TEXTURES=0
 export VICTORY_HEAP_SYNC_FIRST=1 VICTORY_SYNC_IN_PLACE=1 VICTORY_SPANS_QUICK=1 VICTORY_SYNC_FINE=1
@@ -79,7 +83,12 @@ export VICTORY_PIPELINE_WAIT_MS="${VICTORY_PIPELINE_WAIT_MS:-0}"
 
 # --- Wine / vkd3d-proton ------------------------------------------------------
 export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b"
-export VKD3D_CONFIG="${VKD3D_CONFIG-descriptor_heap}"
+# no_upload_hvv: upload heaps in the PC's memory, not the card's (vkd3d-proton puts them in
+# DEVICE_LOCAL | HOST_COHERENT where resizable BAR allows). The layer stages and uploads a lot;
+# on a 16 GB RTX 5080 Laptop the card filled up, 40,084 allocations fell back to system memory,
+# the card stalled on PCIe (2-3 fps spikes) and characters' skin textures never reached it
+# (heads without faces). With it: no fallbacks, 13.2 GB in use after long play, faces drawn.
+export VKD3D_CONFIG="${VKD3D_CONFIG-descriptor_heap,no_upload_hvv}"
 export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS-VK_NV_raw_access_chains}"
 export VKD3D_SHADER_CACHE_PATH="$CACHE/vkd3d-cache"
 # NVIDIA's own disk cache is the one that matters; its default limit would evict.
