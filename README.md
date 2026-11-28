@@ -8,6 +8,8 @@ stalls at scene cuts.
 > **Running it on Linux?** This fork also carries the changes needed to run under Wine / Proton
 > (vkd3d-proton): Microsoft's `d3dcompiler_47`, `VICTORY_PIPELINE_WAIT_MS=0`, logging to a file and
 > pipeline warming. See **[WINE.md](WINE.md)** and `scripts/play-foxhound-wine.sh`.
+> Before changing any switch, read **[FINDINGS.md](FINDINGS.md)** — what was measured on Linux,
+> what made things worse, and what is still open.
 
 > **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
 > title. foxhound is not affiliated with or endorsed by the title's developer or publisher, nor by NVIDIA.
