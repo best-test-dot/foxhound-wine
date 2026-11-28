@@ -1,9 +1,31 @@
 # What was tried on Linux, and what it cost
 
-Everything below was measured under **Proton Experimental (vkd3d-proton) on an NVIDIA RTX 5080
-Laptop, 16 GB VRAM, 32 GB RAM, CachyOS**, with foxhound at 0.2.0-pre.5, Series X profile, the
-scene rendered at 1920×1080. Read this before changing switches: several of the plausible-looking
-ones make things clearly worse, and two of them cost us a whole day of chasing the wrong cause.
+Everything below was measured on the machine in "The machine" below, with foxhound at
+0.2.0-pre.5, Series X profile, the scene rendered at 1920×1080. Read this before changing
+switches: several of the plausible-looking ones make things clearly worse, and two of them cost
+us a whole day of chasing the wrong cause.
+
+## The machine
+
+| | |
+|---|---|
+| CPU | AMD Ryzen 9 9955HX3D, 16 cores / 32 threads, 128 MB L3 in two instances (one CCD has 3D V-Cache: 96 MB, the other 32 MB) |
+| GPU | NVIDIA GeForce RTX 5080 Laptop, 16 GB VRAM, proprietary driver 620.73.04 |
+| Integrated GPU | AMD Radeon 610M (drives the display; the title renders on the RTX through PRIME) |
+| RAM | 32 GB, minus 2 GB reserved for the integrated GPU's frame buffer |
+| Swap | zram only, 14 GB, no disk swap |
+| OS | CachyOS, kernel 7.3.5 |
+| Runtime | Proton Experimental (11.0-…) through `umu-run`, vkd3d-proton, `VKD3D_CONFIG=descriptor_heap` |
+
+Two consequences worth knowing before comparing your numbers:
+
+- **32 GB is tight.** The layer's real footprint (Pss) peaked around 19 GB, but `/proc`'s RSS read
+  28–30 GB because the title's pages are mapped at several addresses. Once the machine swaps, the
+  frame time goes from ~60 ms to 300–600 ms and the game appears to freeze. A larger machine will
+  not show many of the stalls described here.
+- **16 GB of VRAM is the other edge.** The driver's budget is about 13.5–15.5 GB depending on what
+  else uses the card. Anything that pushes textures over it lands them in system memory, and the
+  card then reads them across PCIe — see the `VRAM_BUDGET_MB` entry below.
 
 Frame rates are the layer's own count, in the same corner of the prologue unless stated otherwise.
 
