@@ -369,6 +369,10 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    #[cfg(windows)]
+    if SLOT == 0x1c8 {
+        census_1c8(desc as usize);
+    }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
@@ -388,6 +392,10 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
+        #[cfg(windows)]
+        if calls <= 6 {
+            dump_unknown(SLOT, calls, desc as usize, _iid);
+        }
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
@@ -397,6 +405,99 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+/// Each different set of names in a 0x1c8 description's signature piece
+/// (its third word pair: "POSITION", "TEXCOORD", ...), logged once with
+/// how many calls came before it and the sizes of the pieces: which of the
+/// title's draws these pipelines are (diagnostics, always on; one line per
+/// new set).
+#[cfg(windows)]
+fn census_1c8(desc: usize) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut head = [0u8; 13 * 8];
+    if crate::host::read_there(desc as *const u8, &mut head) < head.len() {
+        return;
+    }
+    let w: Vec<u64> = head.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+    let (sig, len) = (w[3], w[4]);
+    if sig == 0 || !(1..=4096).contains(&len) {
+        return;
+    }
+    let mut bytes = vec![0u8; len as usize];
+    let got = crate::host::read_there(sig as *const u8, &mut bytes);
+    let mut names = Vec::new();
+    for run in bytes[..got].split(|&b| !(b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')) {
+        if run.len() >= 4 && run[0].is_ascii_uppercase() {
+            names.push(String::from_utf8_lossy(run).into_owned());
+        }
+    }
+    let key = names.join(" ");
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(Default::default).insert(key.clone()) {
+        // `VICTORY_PIPELINE_DUMP_NAMES=<name>`: the first description of each
+        // new set holding that name is dumped as `VICTORY_PIPELINE_DUMP`
+        // dumps (numbered by this call), e.g. BLENDINDICES for characters.
+        if let Ok(want) = std::env::var("VICTORY_PIPELINE_DUMP_NAMES")
+            && names.iter().any(|x| *x == want)
+        {
+            dump_unknown(0x1c8, 1_000_000 + n as u32, desc, std::ptr::null());
+        }
+        tracing::info!(
+            call = n,
+            names = %key,
+            packet = w[2],
+            signature = len,
+            code = format_args!("{} {}", w[6], w[10]),
+            "0x1c8 pipeline signature not seen before"
+        );
+    }
+}
+
+/// `VICTORY_PIPELINE_DUMP=<folder>` (diagnostics for [`unknown_pipeline`]):
+/// the first calls' descriptions (1 KiB), the interface id, and what each
+/// of the description's 64-bit words points at: 4 KiB, or the next word's
+/// bytes when that reads as a length (a pointer-length pair, as stages are
+/// in the plain descriptions), up to 1 MiB. Files
+/// `slot<slot>-call<n>-desc.bin`, `-iid.bin`, `-w<word>.bin`.
+#[cfg(windows)]
+fn dump_unknown(slot: usize, call: u32, desc: usize, iid: *const Iid) {
+    let Some(dir) = std::env::var_os("VICTORY_PIPELINE_DUMP") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let name = |what: &str| dir.join(format!("slot{slot:x}-call{call}-{what}.bin"));
+    let mut head = vec![0u8; 1024];
+    let got = crate::host::read_there(desc as *const u8, &mut head);
+    let _ = std::fs::write(name("desc"), &head[..got]);
+    let mut id = [0u8; 16];
+    if !iid.is_null() && crate::host::read_into(iid.cast::<u8>(), &mut id) {
+        let _ = std::fs::write(name("iid"), id);
+    }
+    let words: Vec<u64> = head[..got]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let mut index = Vec::new();
+    for (i, &w) in words.iter().enumerate().take(64) {
+        if !(0x10000..0x8000_0000_0000).contains(&w) {
+            continue;
+        }
+        let next = words.get(i + 1).copied().unwrap_or(0);
+        let len = if (1..=1 << 20).contains(&next) { next as usize } else { 4096 };
+        let mut bytes = vec![0u8; len];
+        let got = crate::host::read_there(w as *const u8, &mut bytes);
+        if got > 0 {
+            let _ = std::fs::write(name(&format!("w{i}")), &bytes[..got]);
+            index.push(format!("w{i} {w:#x} asked {len} got {got}"));
+        }
+    }
+    let _ = std::fs::write(name("index").with_extension("txt"), index.join("\n"));
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -452,7 +553,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = pipeline::create_fspx_compute as *const (); // 0x218: compute in FSPX pieces
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238

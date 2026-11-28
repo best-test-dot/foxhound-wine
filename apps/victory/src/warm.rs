@@ -193,18 +193,30 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
-    let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
-        let told = match came {
-            None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
-        };
-        if told.and_then(|()| out.flush()).is_err() {
-            // Whoever asked is gone.
-            std::process::exit(1);
-        }
-    });
+    // Not on the main thread: its 1 MB stack is what vkd3d-proton overflowed
+    // on some compute programs under Wine, and the process then hung
+    // (`known::stack_bytes`).
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("victory-warm".into())
+            .stack_size(known::stack_bytes())
+            .spawn_scoped(s, || {
+                let mut out = std::io::stdout();
+                known::make(dir, &these, |n, came| {
+                    let told = match came {
+                        None => writeln!(out, "at {n}"),
+                        Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+                    };
+                    if told.and_then(|()| out.flush()).is_err() {
+                        // Whoever asked is gone.
+                        std::process::exit(1);
+                    }
+                });
+            })
+            .map(|_| ())
+    })
+    .context("no thread to make pipelines on")?;
     // Without what a run's end does (nothing to save, the host's threads).
-    let _ = out.flush();
+    let _ = std::io::stdout().flush();
     std::process::exit(0)
 }

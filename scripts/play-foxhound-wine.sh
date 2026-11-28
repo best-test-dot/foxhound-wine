@@ -53,12 +53,21 @@ export VICTORY_CARD_BUFFERS_MIN_KB=64 VICTORY_INDIRECT_WINDOW=1 VICTORY_INDIRECT
 export VICTORY_UPLOAD_AHEAD=1 VICTORY_SHOW_AFTER=1 VICTORY_MAP_THREADS=1
 export VICTORY_WC_NO_BACK=1 VICTORY_WC_NO_BACK_MIN_KB=1024
 export VICTORY_SOFT_VIEWS=copies
-export VICTORY_TEXTURE_POOL=1 VICTORY_RIPE_BLOCKS=0 VICTORY_TEXTURE_NO_WAIT=1 VICTORY_TEXTURE_CATCHUP=0
+# RIPE_BLOCKS=1: with 0 (the Windows script's old value) textures came out in rainbow colours under Wine
+export VICTORY_TEXTURE_POOL=1 VICTORY_RIPE_BLOCKS="${VICTORY_RIPE_BLOCKS:-1}" VICTORY_TEXTURE_NO_WAIT=1 VICTORY_TEXTURE_CATCHUP=0
 export VICTORY_TEXTURE_STAGE_MS=16 VICTORY_LEVELS_ON_DEMAND=0
 export VICTORY_PRELUDE_UPLOADS=1 VICTORY_SHOW_NEW_LATER=1 VICTORY_POOL_SMALL=0 VICTORY_TABLED_REREAD=1
 export VICTORY_QUEUE_HOST_TEXTURES=0
 export VICTORY_HEAP_SYNC_FIRST=1 VICTORY_SYNC_IN_PLACE=1 VICTORY_SPANS_QUICK=1 VICTORY_SYNC_FINE=1
 export VICTORY_HEAP_SYNC_AT_SUBMIT=1 VICTORY_HELPER_PRIORITY=1
+# From play-foxhound.ps1 of 0.2.0-pre.5: a frame's texture passes within 8 ms together, helpers
+# woken at each submission's start (PR #13)
+export VICTORY_TEXSPK_PASS_MS=8 VICTORY_PASSES_HOT=1
+# NOT under Wine: VICTORY_FAULT_UNLOCKED=1 (the Windows script sets it). Write faults on guarded
+# title memory without the guards' lock crashed the world's loading under Proton (2026-11-28,
+# several threads faulting on one descriptor block at once, unhandled 0xc0000005 in copy_simple).
+# With a retry for that crash it runs, but loses write notices: 2.4x more "changed after its upload
+# with nothing to tell" warnings and black wall textures (run 1512).
 # Light without the title's ray tracing: an estimate of indirect light and reflections.
 export VICTORY_AMBIENT=0.8 VICTORY_AMBIENT_AIR=1.5 VICTORY_AMBIENT_SPECULAR=1
 export VICTORY_EARLY_DEPTH=1

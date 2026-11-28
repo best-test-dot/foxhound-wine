@@ -188,6 +188,9 @@ pub fn count(dir: &Path) -> usize {
     n
 }
 
+/// The stack `victory warm` makes pipelines on (see `make::stack_bytes`).
+pub use super::make::stack_bytes;
+
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();

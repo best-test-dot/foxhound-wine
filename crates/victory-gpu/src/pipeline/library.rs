@@ -311,6 +311,40 @@ pub(crate) fn label(text: String) {
     LABEL.with(|l| *l.borrow_mut() = text);
 }
 
+/// Logs library calls (and makes) running for 10 s or more, every 30 s
+/// while they run: a compiler that hangs leaves its pipeline "being made"
+/// for the rest of the run, and nothing else names it.
+/// `VICTORY_PIPELINE_WATCH=0`: off.
+fn watch_calls() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if std::env::var_os("VICTORY_PIPELINE_WATCH").is_some_and(|v| v == "0") {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("pipeline watch".into()).spawn(|| {
+            let mut told: std::collections::HashMap<(u32, u64), u64> = std::collections::HashMap::new();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let now = crate::host::now_us();
+                let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                told.retain(|k, _| calls.iter().any(|c| (c.0, c.3) == *k));
+                for (thread, what, name, since) in calls {
+                    let secs = now.saturating_sub(since) / 1_000_000;
+                    if secs < 10 {
+                        continue;
+                    }
+                    let last = told.entry((thread, since)).or_insert(0);
+                    if *last != 0 && secs < *last + 30 {
+                        continue;
+                    }
+                    *last = secs;
+                    tracing::warn!(thread, what, secs, pipeline = %name, "a host pipeline call has not returned");
+                }
+            }
+        });
+    });
+}
+
 /// A library call of this thread, listed in [`CALLS`] until dropped.
 struct Call(u32, u64);
 
@@ -569,9 +603,16 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    watch_calls();
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        // Without a library (vkd3d-proton under Wine) the make is listed too,
+        // so that the watch names one that never returns.
+        let made = {
+            let _call = call("make", name);
+            create()
+        };
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return made;
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -793,6 +834,16 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
+/// Whether no title pipeline was listed to start early when the list was
+/// first read: a first start, or the first after the cache was emptied.
+static COLD: OnceLock<bool> = OnceLock::new();
+
+/// A first start ([`COLD`]): every pipeline a place draws with is made when
+/// a draw first wants it.
+pub(crate) fn cold_start() -> bool {
+    COLD.get().copied().unwrap_or(false)
+}
+
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
@@ -802,6 +853,7 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        let _ = COLD.set(set.is_empty());
         *used = Some(set);
     }
     used

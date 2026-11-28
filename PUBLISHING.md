@@ -43,22 +43,3 @@ git log --stat 9f8838b..HEAD  # what we changed against upstream
 
 Then create the repository, push, and open with a README that states the base commit
 (`9f8838b`) so users know what upstream version this tracks.
-
-## Keeping it anonymous
-
-The layer itself breaks no licence, but the repository should not be traceable to a
-person. Before the first push:
-
-| | |
-|---|---|
-| Commit identity | A neutral name and a non-existent address. GitHub shows such commits as unattributed: `git -c user.name=winefox -c user.email=winefox@users.noreply.github.com commit` |
-| History | A single "Initial" commit made in a fresh repository (`git archive <tree> \| tar -x`, `git init`, one commit). Nothing from earlier local work travels with it. |
-| Dates | `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE` at a fixed UTC time, so commit timestamps do not reveal a timezone or a working rhythm |
-| Files | No absolute paths (`$HOME` in scripts), no real names, no hostnames, no e-mail addresses |
-| Hardware | No CPU model or other specific combination. "RTX 5080 Laptop, 32 GB" is enough. |
-| Account | A separate account, no profile links, no personal e-mail, no other repositories that identify the owner |
-| Push | `git push` over HTTPS from a network you do not mind being logged; GitHub records IP addresses |
-
-Never add: game files, captured or translated shaders (`*.dxil`, `*.cdxil`), Microsoft's
-`d3dcompiler_47.dll`, NVIDIA Streamline/DLSS files, AMD FidelityFX files, run logs and
-screenshots.

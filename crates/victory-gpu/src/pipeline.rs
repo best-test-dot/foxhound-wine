@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const PIPELINE_IIDS: [Iid; 4] = [
@@ -459,10 +459,58 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Whether one of the containers of the title pipeline `this` is one `f`
+/// picks (false for none bound). Known at the call, before any host
+/// pipeline is made.
+#[cfg(windows)]
+pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Whether the frame about to be shown is not, and the picture on the screen
+/// stays as it was (`VICTORY_FIRST_HOLD`, on unless `0`): on a first start
+/// ([`library::cold_start`]) while at least 64 host pipelines are being made,
+/// for at most 120 s of a run from the first frame held.
+///
+/// On a first start nothing is listed to be made early, and the first scene
+/// asks for some 1,200 pipelines at once: its frames dropped 340 to 2,800
+/// draws each for want of them, a black picture at 3-5 fps for half a minute
+/// (foxhound #19, RTX 5060 8 GB). Shown instead is the last whole picture,
+/// the loading screen. Later starts make the scene's pipelines while the
+/// title loads.
+#[cfg(windows)]
+pub(crate) fn hold_present() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    const MANY: u64 = 64;
+    const MOST: std::time::Duration = std::time::Duration::from_secs(120);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FIRST_HOLD").is_none_or(|v| v != "0")) || !library::cold_start() {
+        return false;
+    }
+    let waiting = make::waiting();
+    let hold = waiting >= MANY && SINCE.get().is_none_or(|since| since.elapsed() < MOST);
+    if hold {
+        let _ = SINCE.get_or_init(std::time::Instant::now);
+        HELD.fetch_add(1, Relaxed);
+        if !HOLDING.swap(true, Relaxed) {
+            tracing::info!(
+                waiting,
+                "first start: the picture stays as it was while the pipelines this place draws with are made (VICTORY_FIRST_HOLD)"
+            );
+        }
+    } else if HOLDING.swap(false, Relaxed) {
+        tracing::info!(held = HELD.load(Relaxed), waiting, "first start: frames are shown again");
+    }
+    hold
 }
 
 /// Draws and dispatches asked of pipelines left out on purpose since the last
@@ -656,6 +704,134 @@ pub(crate) extern "system" fn create_compute_x(
     out: *mut This,
 ) -> HRESULT {
     create_compute(this, desc, iid, out)
+}
+
+/// Device method 0x218: a compute pipeline from code another compiler made,
+/// in pieces: `(root, packet, packet size, hash, hash size, code, code size,
+/// metadata, metadata size, two words of the title's, u64 hash)` (96 B; the
+/// title keeps them in an array, one per call). The pieces are those of an
+/// `FSPX` program (kinds 0, 1, 6 and 7, `victory_shader::fspx_program`):
+/// packed into one and given as a container's `ACCC` part, the pipeline is
+/// made as [`create_compute`] makes one. Seen from the first frames on,
+/// thousands of them (the title's characters went without them: faces).
+/// Off unless `VICTORY_FSPX_PIPELINES=1`: refused as before (E_NOTIMPL).
+/// shortcut: the translation of these programs is not complete. Their
+/// metadata names tables, descriptors and immediate samplers, but not the
+/// root constants and heap indices the code also reads (1,475 of 3,151 in
+/// run 2235 stop at that root type, 752 at code not translated yet), and of
+/// those that translated some compute wrongly: with them the picture was
+/// grey (runs 2232, 2235).
+pub(crate) extern "system" fn create_fspx_compute(
+    _: This,
+    desc: *const u64,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !std::env::var_os("VICTORY_FSPX_PIPELINES").is_some_and(|v| v == "1") || desc.is_null() {
+        if !out.is_null() {
+            // SAFETY: the title's out pointer.
+            unsafe { *out = std::ptr::null() };
+        }
+        return E_NOTIMPL;
+    }
+    // SAFETY: the title passes a description of 12 words.
+    let w = unsafe { std::slice::from_raw_parts(desc, 12) };
+    let made = fspx_container(w).map(|c| shader("compute", &c));
+    // Only a program that translates is handed out: one that does not
+    // would be a pipeline whose dispatches are dropped, and the title,
+    // which goes on without a pipeline it was refused, took such ones
+    // and drew a grey picture (run 2232: 483 of an FSPX root type the
+    // translator does not read yet, 298 of code it does not translate).
+    // `VICTORY_FSPX_PREFIX=<hex digits>`: only programs whose hash (as
+    // logged) begins with one of them, to find by halves which of them
+    // compute wrongly (diagnostics; unset: all).
+    let made = made.filter(|s| {
+        std::env::var("VICTORY_FSPX_PREFIX").map_or(true, |p| s.hash.chars().next().is_some_and(|c| p.contains(c)))
+    });
+    #[cfg(windows)]
+    let made = made.filter(|s| s.translated().is_some());
+    match made {
+        Some(s) => hand_out(
+            vec![s],
+            #[cfg(windows)]
+            None,
+            iid,
+            out,
+        ),
+        None => {
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::warn!(words = format_args!("{w:x?}"), "a compute pipeline in FSPX pieces that does not read or translate: refused");
+            }
+            if !out.is_null() {
+                // SAFETY: as above.
+                unsafe { *out = std::ptr::null() };
+            }
+            E_NOTIMPL
+        }
+    }
+}
+
+/// The pieces a 0x218 description names, as a container with one `ACCC`
+/// part; `None` if they do not look like an FSPX program's.
+fn fspx_container(w: &[u64]) -> Option<Vec<u8>> {
+    const MOST: u64 = 1 << 22;
+    let piece = |at: usize| -> Option<Vec<u8>> {
+        let (ptr, len) = (w[at], w[at + 1]);
+        if ptr == 0 || len == 0 || len > MOST {
+            return None;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        #[cfg(windows)]
+        let got = crate::host::read_there(ptr as *const u8, &mut bytes);
+        #[cfg(not(windows))]
+        let got = 0;
+        (got == bytes.len()).then_some(bytes)
+    };
+    let packet = piece(1)?;
+    let hash = piece(3)?;
+    let code = piece(5)?;
+    let meta = piece(7)?;
+    let le = |b: &[u8], at: usize| b.get(at..at + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    if packet.len() != 0x1c || le(&meta, 0)? != 0x403 || le(&meta, 8)? as usize * 4 != code.len() {
+        return None;
+    }
+    // FSPX: header, four entries of 16 B, then the pieces 4-aligned.
+    let parts: [(u32, &[u8]); 4] = [(0, &packet), (1, &hash), (6, &code), (7, &meta)];
+    let mut fspx = Vec::new();
+    fspx.extend(b"FSPX");
+    fspx.extend(1u32.to_le_bytes());
+    fspx.extend((parts.len() as u32).to_le_bytes());
+    fspx.extend(0u32.to_le_bytes()); // size, below
+    let mut at = 0x10 + 16 * parts.len();
+    for (kind, data) in parts {
+        fspx.extend(kind.to_le_bytes());
+        fspx.extend((at as u32).to_le_bytes());
+        fspx.extend((data.len() as u32).to_le_bytes());
+        fspx.extend(0u32.to_le_bytes());
+        at += data.len().next_multiple_of(4);
+    }
+    for (_, data) in parts {
+        fspx.extend(data);
+        fspx.resize(fspx.len().next_multiple_of(4), 0);
+    }
+    let size = fspx.len() as u32;
+    fspx[12..16].copy_from_slice(&size.to_le_bytes());
+    // DXBC: header (digest: the title's hash twice), one part.
+    let mut c = Vec::new();
+    c.extend(b"DXBC");
+    c.extend(w[11].to_le_bytes());
+    c.extend(w[11].to_le_bytes());
+    c.extend(1u16.to_le_bytes());
+    c.extend(0u16.to_le_bytes());
+    let total = 0x20 + 4 + 8 + fspx.len();
+    c.extend((total as u32).to_le_bytes());
+    c.extend(1u32.to_le_bytes());
+    c.extend(0x24u32.to_le_bytes());
+    c.extend(b"ACCC");
+    c.extend((fspx.len() as u32).to_le_bytes());
+    c.extend(fspx);
+    Some(c)
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a

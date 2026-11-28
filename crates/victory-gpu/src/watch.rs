@@ -3172,6 +3172,16 @@ pub(crate) fn install() {
         if writable(at) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // A block another thread opened without the lock ([`open_unlocked`])
+        // and that is not ours to open any more: the store is made again, which
+        // faults again if the page is still read-only (bounded per thread).
+        // Under Wine the view's protection as `VirtualQuery` tells it did not
+        // read as PAGE_READWRITE after such an opening, and the fault went
+        // unhandled in three threads at once (2026-11-28, copy_simple,
+        // VICTORY_FAULT_UNLOCKED=1).
+        if unlocked() && !PROTECTED.any(block, block + 1) && retry_write(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         match ours {
             Some(exit) => fail(exit),
             None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
@@ -3186,6 +3196,51 @@ pub(crate) fn install() {
 }
 
 /// Whether `at` is committed read-write memory now.
+/// Whether a write fault at `at` on a block no longer guarded is to be made
+/// again: up to [`RETRIES`] times in a row on this thread, yielding between,
+/// with what `VirtualQuery` says of the page logged the first time.
+fn retry_write(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    const RETRIES: u32 = 4096;
+    thread_local! {
+        /// The page last made again, how many times since `since` (ms).
+        static IN_A_ROW: std::cell::Cell<(usize, u32, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+    }
+    let page = at & !0xfff;
+    let now = crate::host::now_ms();
+    let n = IN_A_ROW.with(|c| {
+        let (last, n, since) = c.get();
+        // (A second later it is another fault of the same page, not this one.)
+        let (n, since) = if last == page && now.saturating_sub(since) < 1000 { (n + 1, since) } else { (1, now) };
+        c.set((page, n, since));
+        n
+    });
+    if n == 1 {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                state = format_args!("{:#x}", info.State),
+                protect = format_args!("{:#x}", info.Protect),
+                kind = format_args!("{:#x}", info.Type),
+                "a write fault on a block opened without the guards' lock, made again (VICTORY_FAULT_UNLOCKED): the page as the system tells it"
+            );
+        });
+    }
+    if n > RETRIES {
+        IN_A_ROW.with(|c| c.set((0, 0, 0)));
+        return false;
+    }
+    if n > 16 {
+        std::thread::yield_now();
+    }
+    true
+}
+
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,

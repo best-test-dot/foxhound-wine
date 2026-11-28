@@ -549,6 +549,127 @@ impl Module {
         live
     }
 
+    /// Gives every loop one back edge, as DXC's loops have: a back edge
+    /// from a block that has another one goes through a block of its own,
+    /// and the back edges of a header with several meet in one new latch
+    /// (with phis for what each brought). dxil-spirv (vkd3d-proton under
+    /// Wine) takes one back edge per block and per header; up to its
+    /// 2026-11-23 rewrite it recursed without end over a second one in
+    /// programs with subgroup shuffles (`flatten_subgroup_shuffles`), and
+    /// the pipeline never came: 38 compute programs of the title, prop_nocull's
+    /// culling (fdd56d97a806bcca) among them. Back edges as dxil-spirv finds
+    /// them: to a block on the depth-first path, successors in order.
+    /// `VICTORY_SINGLE_LATCH=0`: left as they are.
+    pub fn single_latches(&mut self) {
+        if std::env::var_os("VICTORY_SINGLE_LATCH").is_some_and(|v| v == "0") || self.blocks.is_empty() {
+            return;
+        }
+        let back = self.back_edges();
+        // A block with two back edges: each but the first through a block of its own.
+        let mut by_block: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &(b, h) in &back {
+            by_block.entry(b).or_default().push(h);
+        }
+        let mut blocks: Vec<usize> = by_block.keys().copied().collect();
+        blocks.sort_unstable();
+        for b in blocks {
+            let heads = &by_block[&b];
+            if heads.len() < 2 {
+                continue;
+            }
+            for &h in &heads[1..] {
+                let e = self.new_block();
+                self.retarget(b, h, e);
+                self.rename_incoming(h, b, e);
+                self.blocks[e].term = Some(Term::Br(h));
+            }
+        }
+        // A header with several back edges: one latch for them all.
+        let back = self.back_edges();
+        let mut by_head: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &(b, h) in &back {
+            let v = by_head.entry(h).or_default();
+            if !v.contains(&b) {
+                v.push(b);
+            }
+        }
+        let mut heads: Vec<usize> = by_head.keys().copied().collect();
+        heads.sort_unstable();
+        for h in heads {
+            let latches = by_head[&h].clone();
+            if latches.len() < 2 {
+                continue;
+            }
+            let l = self.new_block();
+            for &p in &self.blocks[h].phis.clone() {
+                let Op::Phi(incoming) = &self.insts[p as usize].op else { continue };
+                let (from_latches, rest): (Vec<_>, Vec<_>) =
+                    incoming.iter().copied().partition(|(_, b)| latches.contains(b));
+                if from_latches.is_empty() {
+                    continue;
+                }
+                let ty = self.insts[p as usize].ty;
+                let merged = self.phi(l, ty);
+                self.set_phi(merged, from_latches);
+                let mut now = rest;
+                now.push((merged, l));
+                self.set_phi(V::Inst(p), now);
+            }
+            for &b in &latches {
+                self.retarget(b, h, l);
+            }
+            self.blocks[l].term = Some(Term::Br(h));
+        }
+    }
+
+    /// Edges to a block on the depth-first path from block 0.
+    fn back_edges(&self) -> Vec<(usize, usize)> {
+        let mut state = vec![0u8; self.blocks.len()]; // 0 new, 1 on the path, 2 done
+        let mut stack = vec![(0usize, 0usize)];
+        let mut back = Vec::new();
+        state[0] = 1;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&s) if state[s] == 0 => {
+                    state[s] = 1;
+                    stack.push((s, 0));
+                }
+                Some(&s) if state[s] == 1 => back.push((b, s)),
+                Some(_) => {}
+                None => {
+                    state[b] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        back
+    }
+
+    /// `b`'s branches to `from` go to `to`.
+    fn retarget(&mut self, b: usize, from: usize, to: usize) {
+        let swap = |t: usize| if t == from { to } else { t };
+        self.blocks[b].term = match self.blocks[b].term {
+            Some(Term::Br(t)) => Some(Term::Br(swap(t))),
+            Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, swap(t), swap(f))),
+            other => other,
+        };
+    }
+
+    /// `h`'s phis take what came from `from` as coming from `to`.
+    fn rename_incoming(&mut self, h: usize, from: usize, to: usize) {
+        for &p in &self.blocks[h].phis {
+            if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                for (_, b) in incoming.iter_mut() {
+                    if *b == from {
+                        *b = to;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
@@ -735,6 +856,31 @@ impl Module {
                 fold[b] = Some((*p, h));
             }
         }
+        // A fold must leave one back edge per block and per header, as DXC's
+        // loops have: a predecessor that would take two latches (an inner
+        // and an outer loop's), or that has a back edge of its own, and a
+        // header with another back edge keep their latches. dxil-spirv
+        // (vkd3d-proton under Wine) takes one back edge per block and per
+        // header; up to its 2026-11-23 rewrite it recursed without end over
+        // a second one when the program has subgroup shuffles
+        // (`flatten_subgroup_shuffles`: `find_common_dominator` and
+        // `recompute_immediate_dominator`), and the pipeline never came:
+        // 38 compute programs, prop_nocull's culling (fdd56d97a806bcca) among
+        // them. `VICTORY_LATCH_FOLD_ANY=1` folds as before.
+        if !fold_any() {
+            let mut folds_into = vec![0u32; self.blocks.len()];
+            for f in fold.iter().flatten() {
+                folds_into[f.0] += 1;
+            }
+            let back_preds = |h: usize| preds[h].iter().filter(|&&q| pos[q] >= pos[h]).count();
+            for b in 0..self.blocks.len() {
+                let Some((p, h)) = fold[b] else { continue };
+                let own_back = succs(p).iter().any(|&s| s != b && pos[s] <= pos[p]);
+                if folds_into[p] > 1 || own_back || back_preds(h) > 1 {
+                    fold[b] = None;
+                }
+            }
+        }
         let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in layout.iter().enumerate() {
@@ -907,6 +1053,13 @@ const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.
+/// `VICTORY_LATCH_FOLD_ANY=1`: empty latches are folded even where that
+/// leaves a block or a loop header with two back edges (as before).
+fn fold_any() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LATCH_FOLD_ANY").is_some_and(|v| v == "1"))
+}
+
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {

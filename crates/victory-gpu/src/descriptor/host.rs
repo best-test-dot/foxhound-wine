@@ -1912,6 +1912,22 @@ pub(crate) fn probe_view_limit() {
             RAW_TWINS
         } else if fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
+        } else if fits(PORTABLE_VIEWS + 1) {
+            // The most the host takes between the two (to 4,096 views): on
+            // vkd3d-proton over NVIDIA (VK_EXT_descriptor_heap) 2^21 is
+            // refused, and the title's heap of 1,245,184 views was capped at
+            // 1,000,000, the views past it reading null (run 1525,
+            // 2026-11-28: heads without their skin).
+            let (mut ok, mut no) = (PORTABLE_VIEWS + 1, UNCAPPED_VIEWS);
+            while no - ok > 4096 {
+                let mid = ok + (no - ok) / 2;
+                if fits(mid) {
+                    ok = mid;
+                } else {
+                    no = mid;
+                }
+            }
+            ok
         } else {
             PORTABLE_VIEWS
         };
