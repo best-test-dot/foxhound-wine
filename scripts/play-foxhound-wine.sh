@@ -73,7 +73,9 @@ export VICTORY_TEXSPK_PASS_MS=8 VICTORY_PASSES_HOT=1
 # With a retry for that crash it runs, but loses write notices: 2.4x more "changed after its upload
 # with nothing to tell" warnings and black wall textures (run 1512).
 # Light without the title's ray tracing: an estimate of indirect light and reflections.
-export VICTORY_AMBIENT=0.8 VICTORY_AMBIENT_AIR=1.5 VICTORY_AMBIENT_SPECULAR=1
+# SPECULAR=0.3 (upstream script: 1): with 1 the estimate makes every face look wet; 0.3 is
+# right. 0 is worse: it falls back to the title's own sky light, far brighter and blue.
+export VICTORY_AMBIENT=0.8 VICTORY_AMBIENT_AIR=1.5 VICTORY_AMBIENT_SPECULAR=0.3
 export VICTORY_EARLY_DEPTH=1
 export VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298
 export VICTORY_PIPELINE_BOOK=1
