@@ -119,34 +119,83 @@ real shared footprint was **6.4 GB** (`smaps_rollup`'s `Pss_Shmem`), and 28–30
 **19.3 GB** of Pss. `prace/sber-pamet.sh` in the working tree samples Pss, the zram figures and
 `vmstat`; use something like it before believing a memory number.
 
-## Two problems that looked like one
+## Heads without faces: three separate faults
 
-**Heads without faces** was chased for a day as a texture or pipeline bug. It was neither: the
-card was full of upload heaps, so the skin textures never reached it (see `no_upload_hvv` above).
-Once they had room, the faces appeared.
+Heads without faces took two days and turned out to be **three unrelated faults**, each of which
+hides the others. If you see it, check all three.
 
-Two things that did look like it and were not:
+### 1. The card was full, so skin textures never reached it
 
-- **Address folding in placed views** (`aac8377`): upstream's fix for shapes of placed views growing
-  without end also moved a buffer view's first element into its address. Under vkd3d-proton that
-  address need not suit the host's view ("buffer view not on an element of its host copy"), and
-  characters lost the skin of their heads **at a distance** while keeping it close up. With the
-  fold off (`VICTORY_PLACED_FOLD=1` turns it back on) and the padding words still cleared, the
-  shapes stay few (27,000 after 3 minutes, ~8 MB, and slowing).
+Upload heaps sat in VRAM (see `no_upload_hvv` above); with the card full, the skin's textures were
+among the ones that never made it. Fixing the card brought back most faces.
+
+### 2. Address folding put a buffer view off its host copy
+
+`aac8377`: upstream's fix for shapes of placed views growing without end also moved a buffer view's
+first element into its address. Under vkd3d-proton that address need not suit the host's view
+("buffer view not on an element of its host copy"), and characters lost the skin of their heads **at
+a distance** while keeping it close up. With the fold off (`VICTORY_PLACED_FOLD=1` turns it back on)
+and the padding words still cleared, the shapes stay few (27,000 after 3 minutes, ~8 MB, slowing).
+
+### 3. A one-shot compute is dropped while its pipeline is being translated — this is the cutscene one
+
+The remaining heads — the detailed ones cutscenes use — drew nothing at all: no colour, not even
+depth. The geometry is correct in the G-buffer's other targets, and the eyes, teeth and hair
+rendered, because those are separate meshes.
+
+The cause: `ped_standard_head_cs` `CS_ComputeBlendshapeMappings` runs **once**, when a character is
+loaded, and fills a mapping buffer the head's vertex shader reads. Under Wine vkd3d-proton does not
+persist pipelines, so at the first world frame about **eighty pipelines are used for the first time
+at once**, and every draw or dispatch whose pipeline is still being translated is **dropped**
+(`VICTORY_PIPELINE_WAIT_MS=0`). The mapping computation is one of them. The buffer stays filled with
+NaN (bit pattern `0xFFFFFFFF`, "never written"), the head's vertices are NaN, and nothing is drawn.
+It is never retried, so the head stays faceless for the rest of the run.
+
+Measured in a capture: Lucia's mapping buffer held valid increasing numbers; the boat man's, of the
+same size, was NaN in all 6,686 words.
+
+**Fix** (`efe9ed4`): `VICTORY_WAIT_FOR=<hash>[,<hash>...]` (default `61e54e90adccaf6a`, that one
+shader) waits for those programs' pipelines regardless of the frame's budget, up to 5 s, and logs
+`a program the title runs once was waited for … ms= made=`. In the run that fixed it the wait was
+**13 ms, once**, and the frame rate did not move (median 30 fps, minimum 17.8 against 3.5 with a
+blunt `VICTORY_PIPELINE_WAIT_MS=500`).
+
+Two cheaper-looking fixes that are not enough: raising `VICTORY_PIPELINE_WAIT_MS` to 500 (works,
+but the half-second budget of the first world frame is spent on other pipelines first, so faces
+come back only by luck of timing), and waiting on compute pipelines in general (that dispatch is
+not reached in time).
+
+### Skin looked wet
+
+With `VICTORY_AMBIENT_SPECULAR=1` the skin's reflection estimate is too strong and every face looks
+wet. **0.3** looks right. `=0` is worse: it falls back to the title's own sky light, which the code
+notes is 10–30 against the estimate's 0.01–0.1, and blue.
+
+### Not the cause
+
 - **The `0x1c8` pipeline method**: 11,041 pipelines were built from it and the title bound **6**,
-  all `POSITION COLOR TEXCOORD` UI ones. Not the way to anything.
+  all `POSITION COLOR TEXTURE` UI ones.
+- **Occlusion culling / the HiZ pyramid**: leaving the pyramid builders out changed nothing.
+- **Indirect batching** (`VICTORY_INDIRECT_BATCH`, `VICTORY_INDIRECT_WINDOW`): off changed nothing.
+- **The BVH builder**: run with `VICTORY_BVH_BUILDER=1` the builder ran whole and the faces did not
+  come back (and the run fell to 4 fps).
+- **The facial-animation compute graph** and its blendshape translation pass: skipping the graph
+  output translation removes the face of a character that *had* one, which proves the vertex offsets
+  matter, but the graph itself computes correctly.
 
 ## Still open
 
-- **Dark skin in shadow.** Some faces are drawn but very dark — in the bar under direct light they
-  are right, outside in shade they are not. The layer leaves out the title's ray-tracing passes
-  ("shades ray-tracing hits without BVH, left out", 600–900 draws a frame) and replaces them with an
-  estimate (`VICTORY_AMBIENT*`). Missing bounce light is the likely cause.
-- **CPU-bound frames.** With the bus stall gone, preparing a submission costs ~70 ms a frame, of
-  which ~48 ms is copying the title's memory into the card's copies. That is the layer's original
-  work, and it is what now holds the frame rate and how fast the world streams in.
-- **A rare `device removed` (`0x887A0005`)** — a handful of times in a day of runs, always
-  recoverable, cause not yet found.
+- **The card's budget shrinks as the run goes on.** vkd3d reports 15.7 GB at the start and 11.9 GB
+  later, while `nvidia-smi` shows the process holding 15.4 GB of 16.3. Some 3.8 GB is held outside
+  vkd3d's accounting — driver pipeline caches are the leading candidate. When the card fills, new
+  textures wait, which is what makes streaming look slow.
+- **CPU-bound frames.** A frame is ~60 ms: 31–42 ms preparing in the layer (17–25 ms of it copying
+  the title's memory into the card's copies) and 16–23 ms on the card. Both have to come down for
+  30 fps.
+- **Ray tracing.** The title's RT passes are left out and replaced by an estimate; the BVH builder
+  costs about 40 ms of card time a frame on a stronger card than this one. Not a switch away.
+- **A rare `device removed` (`0x887A0005`)** and occasional hangs on a loading screen (all threads
+  in `futex_wait`, card idle, frames still ticking) — a handful over two days, cause not found.
 - **A new build's first cutscene can be black** while its pipelines are made (the vkd3d shader cache
   is per configuration); the second scene is fine and later runs are fine.
 
