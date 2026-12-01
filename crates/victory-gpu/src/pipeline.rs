@@ -316,13 +316,45 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]
-pub(crate) fn builder_rests(why: &'static str) {
+pub(crate) fn builder_rests(this: This, why: &'static str) {
+    crate::bvh_trace::rested(this, why);
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
     b.rests = crate::frame::current() + 2;
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
         tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
     }
+}
+
+/// A builder stage's name for the logs: its program's hash, with the host
+/// pipeline's state (made, being made, failed).
+#[cfg(windows)]
+pub(crate) fn builder_label(this: This) -> String {
+    if this.is_null() {
+        return "null".into();
+    }
+    let p = pipeline(this);
+    format!("{} ({})", make::hashes(&p.host), make::state(&p.host))
+}
+
+/// A builder stage's program hash.
+#[cfg(windows)]
+pub(crate) fn builder_hash(this: This) -> String {
+    if this.is_null() {
+        return "null".into();
+    }
+    make::hashes(&pipeline(this).host)
+}
+
+/// Why the builder does not run now: resting, off, or not allowed.
+#[cfg(windows)]
+pub(crate) fn builder_why() -> crate::bvh_trace::Outcome {
+    use crate::bvh_trace::Outcome;
+    if std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1") {
+        return Outcome::NotAllowed;
+    }
+    let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::frame::current() < b.rests { Outcome::Resting } else { Outcome::Off }
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see
@@ -340,12 +372,22 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
+    // Made here and now, on the recording thread: logged with its time.
+    let started = std::time::Instant::now();
+    let missing: Vec<String> = b
+        .pipelines
+        .iter()
+        .filter(|p| !make::now(p))
+        .map(|p| format!("{} ({})", make::hashes(p), make::state(p)))
+        .collect();
+    let made_ms = started.elapsed().as_millis() as u64;
     if !missing.is_empty() {
         b.off = b.pipelines.len();
         tracing::warn!(
             missing = missing.len(),
             of = b.pipelines.len(),
+            made_ms,
+            frame = crate::frame::current(),
             which = ?missing,
             "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
         );
@@ -354,6 +396,8 @@ pub(crate) fn builder_runs() -> bool {
     b.off = 0;
     tracing::info!(
         pipelines = b.pipelines.len(),
+        made_ms,
+        frame = crate::frame::current(),
         "the ray-tracing structure builder runs: all of its programs have host pipelines"
     );
     b.whole = true;
@@ -575,9 +619,24 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
+        let why = skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+            .or_else(|| make::missing(&p.host));
+        // Which pipelines lose draws or dispatches while they are made (each
+        // named once, with the frame): one the title runs only once (a bake,
+        // a table computed at load) is lost for the whole run.
+        if why.as_deref() == Some("being made") {
+            static NAMED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+            let first = NAMED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(this as usize);
+            if first {
+                tracing::warn!(frame = crate::frame::current(), shaders = ?p.shaders, "dropped while its pipeline is being made");
+            }
+        }
+        why
     };
     if let Some(why) = why {
         note_why(why);
@@ -621,6 +680,7 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
+    crate::device::created_the_usual_way();
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
@@ -635,6 +695,14 @@ fn hand_out(
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
         b.whole = false;
+        if crate::bvh_trace::on() {
+            tracing::info!(
+                stage = %make::hashes(&host),
+                pipelines = b.pipelines.len(),
+                frame = crate::frame::current(),
+                "structure builder: the title made a pipeline of it (looked at again at its next dispatch)"
+            );
+        }
     }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),

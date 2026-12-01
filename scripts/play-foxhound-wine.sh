@@ -60,6 +60,12 @@ export VICTORY_TEXTURE_POOL=1 VICTORY_RIPE_BLOCKS="${VICTORY_RIPE_BLOCKS:-1}" VI
 # STAGE_MS=48 (Windows script: 16): the texture pass may take up to 48 ms a frame, 60 MB instead of ~34
 # (2026-11-28). LEVELS_ON_DEMAND=1 turns off held levels and has no tiles to give on vkd3d: 2.8 fps.
 export VICTORY_TEXTURE_STAGE_MS="${VICTORY_TEXTURE_STAGE_MS:-48}" VICTORY_LEVELS_ON_DEMAND=0
+# ROOM_REAL=0 (v0.8 turns it on): no room for textures while the card's memory in use is within
+# 256 MB of its budget. Under vkd3d-proton the budget the system gives falls from 15.6 GB to about
+# 12.0 GB once the world loads, and in use stands at 11.4-11.7 GB from then on, so every texture
+# waited: "the card has no room for more" all run, textures loading visibly slower than on
+# 0.2.0-pre.5, which stood at the same 11.7 of 11.9 GB and drew (2026-11-29, runs 153607/154027).
+export VICTORY_ROOM_REAL="${VICTORY_ROOM_REAL:-0}"
 export VICTORY_PRELUDE_UPLOADS=1 VICTORY_SHOW_NEW_LATER=1 VICTORY_POOL_SMALL=0 VICTORY_TABLED_REREAD=1
 export VICTORY_QUEUE_HOST_TEXTURES=0
 export VICTORY_HEAP_SYNC_FIRST=1 VICTORY_SYNC_IN_PLACE=1 VICTORY_SPANS_QUICK=1 VICTORY_SYNC_FINE=1
@@ -70,18 +76,47 @@ export VICTORY_TEXSPK_PASS_MS=8 VICTORY_PASSES_HOT=1
 # NOT under Wine: VICTORY_FAULT_UNLOCKED=1 (the Windows script sets it). Write faults on guarded
 # title memory without the guards' lock crashed the world's loading under Proton (2026-11-28,
 # several threads faulting on one descriptor block at once, unhandled 0xc0000005 in copy_simple).
-# With a retry for that crash it runs, but loses write notices: 2.4x more "changed after its upload
-# with nothing to tell" warnings and black wall textures (run 1512).
+# With a retry for that crash it ran, but lost write notices: 2.4x more "changed after its upload
+# with nothing to tell" warnings and black wall textures (run 1512). v0.8 rewrote that path (it waits
+# for OPEN_DONE instead of asking Windows) and the retry was dropped with it; not yet run on Wine.
+# New in v0.8's script, not yet run on Wine, so off here unless asked for: stores into guarded memory
+# done beside the guard, and blocks written again and again left open for 50 ms (upstream measured
+# waits for the guards 8.7 -> 2.5 ms a frame). This is the work our ~70 ms frame preparation was
+# spent on, so it is the first thing to try: VICTORY_STORE_BESIDE=1 VICTORY_GUARD_HOT=50.
+export VICTORY_STORE_BESIDE="${VICTORY_STORE_BESIDE:-0}"
+# Memory windows of 256 KB with tails (default 4 MB): about 3 GB less of the PC's memory in the
+# opening, at 29-31 fps (FINDINGS.md). A run with 256 KB and no tails went from 15 to 7 fps
+# (2026-11-28), so keep the two together.
+export VICTORY_WINDOW_KB="${VICTORY_WINDOW_KB:-256}" VICTORY_WINDOW_TAILS="${VICTORY_WINDOW_TAILS:-1}"
 # Light without the title's ray tracing: an estimate of indirect light and reflections.
-# SPECULAR=0.3 (upstream script: 1): with 1 the estimate makes every face look wet; 0.3 is
-# right. 0 is worse: it falls back to the title's own sky light, far brighter and blue.
-export VICTORY_AMBIENT=0.8 VICTORY_AMBIENT_AIR=1.5 VICTORY_AMBIENT_SPECULAR=0.3
+export VICTORY_AMBIENT=0.8 VICTORY_AMBIENT_AIR=1.5 VICTORY_AMBIENT_SPECULAR=1
 export VICTORY_EARLY_DEPTH=1
 export VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298
 export VICTORY_PIPELINE_BOOK=1
 export VICTORY_NATIVE_1440P=1
 # Linux: a draw whose pipeline never arrives must be dropped, not waited for (WINE.md).
+# Rechecked on v0.8.1: pipeline/make.rs waits as in 0.2.0-pre.5 (500 ms a frame by default; only
+# the library's saves in a burst changed), so this stays. single_latches may have removed the
+# pipelines that never finished; VICTORY_PIPELINE_WAIT_MS=5 tells whether a small wait now costs
+# nothing (watch "waiting for pipelines" in the frame line).
 export VICTORY_PIPELINE_WAIT_MS="${VICTORY_PIPELINE_WAIT_MS:-0}"
+# Frame rate: the title's own limit is 30. The switch is the layer's VICTORY_FRAME_INTERVAL_MS (the
+# Windows launcher's "Frame rate" list sets the same one: 25 for 40, 16.667 for 60): our frame clock
+# ticks at it and the title's three reads of its 30 are patched to the matching rate, so its frame
+# time, limiter and simulation step follow (the log says "frame rate: our clock ... 3 of 3 reads").
+# Upstream's Recommended settings (aba2e9c) pick 60 only with 30 GB of RAM and 12 threads or more:
+# gameplay 30.0 -> 38.8 fps median on an RTX 4070 SUPER, and the two stops at 60 (issue #9, "Failed
+# to allocate upload buffer" where the world first loads) were PCs short of memory for programs.
+# The same rule here, by what Linux counts (MemTotal; 32 GB installed commonly shows as 29-31).
+# Not yet measured on Wine. VICTORY_FRAME_INTERVAL_MS=16.667 asks for 60 whatever the rule says,
+# VICTORY_FRAME_INTERVAL_MS= (empty) keeps the title's 30.
+if [ -z "${VICTORY_FRAME_INTERVAL_MS+x}" ]; then
+    ram_gb=$(awk '/^MemTotal:/ { print int($2 / 1048576) }' /proc/meminfo 2>/dev/null)
+    if [ "${ram_gb:-0}" -ge 30 ] && [ "$(nproc 2>/dev/null || echo 1)" -ge 12 ]; then
+        VICTORY_FRAME_INTERVAL_MS=16.667
+    fi
+fi
+if [ -n "${VICTORY_FRAME_INTERVAL_MS:-}" ]; then export VICTORY_FRAME_INTERVAL_MS; else unset VICTORY_FRAME_INTERVAL_MS; fi
 
 # --- Wine / vkd3d-proton ------------------------------------------------------
 export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b"

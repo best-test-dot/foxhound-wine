@@ -603,14 +603,14 @@ impl HostPipeline {
         // Not from the library if it has static samplers (their places in the
         // driver's table differ between runs: `library::with_static_samplers`).
         let _samplers = super::library::with_static_samplers(!samplers.is_empty());
-        let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+        let dxil = |i: usize| {
+            stages.get(i).and_then(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice())
+        };
+        let code = |i| {
+            dxil(i).map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -619,7 +619,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[dxil(0).unwrap_or_default()], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -677,7 +677,7 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default()],
                 &state,
             );
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
@@ -700,7 +700,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                state: String::new(),
+                state: state_text(g, depth_bounds),
             });
         }
 
@@ -755,13 +755,13 @@ impl HostPipeline {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default(), gs],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default()],
                 &state,
             ),
         };
@@ -816,36 +816,66 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                    format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-                    )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
-                format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
-            },
+            state: state_text(g, depth_bounds),
         })
     }
+}
+
+/// The depth, stencil, rasteriser and blend state of a graphics or mesh
+/// pipeline, for the capture's op lines (`state [...]`). The first target's
+/// blend as before; with independent blending, every target's after it
+/// (a pass of six targets can blend or mask each one differently).
+fn state_text(g: &GraphicsState, depth_bounds: bool) -> String {
+    let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+    let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+        format!(
+            "fail {} depth-fail {} pass {} func {}",
+            f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+        )
+    };
+    let bounds = if depth_bounds { " bounds true" } else { "" };
+    let mut text = format!(
+        "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+        d.DepthEnable.as_bool(),
+        d.DepthWriteMask.0,
+        d.DepthFunc.0,
+        d.StencilEnable.as_bool(),
+        d.StencilReadMask,
+        d.StencilWriteMask,
+        face(&d.FrontFace),
+        face(&d.BackFace),
+        r.CullMode.0,
+        r.FrontCounterClockwise.as_bool(),
+        b.BlendEnable.as_bool(),
+        b.SrcBlend.0,
+        b.DestBlend.0,
+        b.BlendOp.0,
+        b.RenderTargetWriteMask
+    );
+    let count = (g.targets.NumRenderTargets as usize).min(8);
+    if g.blend.IndependentBlendEnable.as_bool() && count > 1 {
+        let per: Vec<String> = g.blend.RenderTarget[..count]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    "{i}: blend {} src {} dst {} op {} asrc {} adst {} mask {:#x}",
+                    t.BlendEnable.as_bool(),
+                    t.SrcBlend.0,
+                    t.DestBlend.0,
+                    t.BlendOp.0,
+                    t.SrcBlendAlpha.0,
+                    t.DestBlendAlpha.0,
+                    t.RenderTargetWriteMask
+                )
+            })
+            .collect();
+        text.push_str(&format!("; targets [{}]", per.join(", ")));
+    }
+    if g.blend.AlphaToCoverageEnable.as_bool() {
+        text.push_str("; alpha-to-coverage");
+    }
+    text
 }
 
 /// A stream subobject: its type, then its description, pointer-aligned.
@@ -1010,15 +1040,6 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
-}
-
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
 fn root_signature(
@@ -1223,6 +1244,11 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
+        eprintln!("host adapter: software={}", host.software);
+        if host.software {
+            eprintln!("the software adapter does not enforce depth bounds; skipped");
+            return;
+        }
         if !host.depth_bounds() {
             eprintln!("no host depth bounds support; skipped");
             return;

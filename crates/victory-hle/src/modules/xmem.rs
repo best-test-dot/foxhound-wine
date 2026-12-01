@@ -184,6 +184,12 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    if !at.is_null() && kind & MEM_COMMIT != 0 && ledger::on() {
+        ledger::committed(at as usize, size);
+    }
+    if !at.is_null() && placeholder {
+        victory_gpu::title_placeholder_reserved(at as usize, size);
+    }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
@@ -2756,8 +2762,34 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    // Asked before the free (the reservation is gone after it).
+    let ledger_end = ledger::on().then(|| {
+        if kind & MEM_RELEASE != 0 {
+            ledger::reservation_end(address as usize)
+        } else {
+            address as usize + size
+        }
+    });
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if let Some(end) = ledger_end
+        && freed != 0
+        && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0
+    {
+        ledger::freed(address as usize, end);
+    }
+    freed
+}
+
+/// The title's own `VirtualAlloc`, with `VICTORY_XMEM_LEDGER=1` only: as it
+/// is, its commits counted by caller (`ledger`).
+extern "system" fn title_virtual_alloc(address: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    // SAFETY: the title's own arguments.
+    let at = unsafe { VirtualAlloc(address, size, kind, protect) };
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        ledger::committed(at as usize, size);
+    }
+    at
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone
@@ -2786,10 +2818,11 @@ pub(crate) fn module() -> HleModule {
         crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
     ];
+    let ledger = crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize };
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: soft.then_some(asks).into_iter().flatten().chain(ledger::on().then_some(ledger)).chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -3085,7 +3118,7 @@ mod tests {
         assert!(lazy(c));
         assert_eq!(map_pages(c, 3, std::ptr::null(), true), c);
         assert!(!lazy(c));
-        assert!(physical().views.get(&(c as usize)).is_none());
+        assert!(!physical().views.contains_key(&(c as usize)));
         assert_eq!(host(c), MEM_RESERVE);
         assert_eq!(map_pages(c, 3, pages.as_ptr(), false), c);
         // SAFETY: mapped.
@@ -3096,7 +3129,7 @@ mod tests {
         assert_eq!(map_pages(d, 3, pages.as_ptr(), true), d);
         assert_eq!(map_pages(at(d, 1), 1, std::ptr::null(), true), at(d, 1));
         assert!(lazy(d) && lazy(at(d, 2)));
-        assert!(physical().views.get(&(at(d, 1) as usize)).is_none());
+        assert!(!physical().views.contains_key(&(at(d, 1) as usize)));
         assert!(materialize(at(d, 2) as usize, 1));
         assert!(!lazy(at(d, 2)) && lazy(d));
         // SAFETY: mapped now.
@@ -3189,7 +3222,7 @@ mod tests {
         assert_eq!(read(heap, 1), ((true, 1), vec![2]));
         // Unmapped: gone, with no view of the host's ever there.
         assert!(alias_as((heap + PAGE) as u64, 0, PAGE as u64, false, true));
-        assert!(!lazy(heap + PAGE) && physical().views.get(&(heap + PAGE)).is_none());
+        assert!(!lazy(heap + PAGE) && !physical().views.contains_key(&(heap + PAGE)));
         assert_eq!(soft_runs(heap, 4 * PAGE), [(heap, PAGE), (heap + 2 * PAGE, PAGE)]);
         assert_eq!(read(heap + PAGE, 2 * PAGE).0, (false, PAGE));
         // The CPU touches one: the handler maps it with its page's bytes,
@@ -3767,5 +3800,218 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+}
+
+/// Diagnostics (`VICTORY_XMEM_LEDGER=1`): the title's `XMemVirtualAlloc`
+/// commits and its `VirtualFree`s, by who called (three frames of the
+/// title's stack, as module+offset), and every 5 s the callers holding the
+/// most and those that grew the most since the last report.
+///
+/// Why: with the ray-tracing structure builder (run 204359, 2026-11-30) the
+/// process's private memory grew from 9.8 to 21.5 GB in three minutes. Under
+/// Wine every private allocation lies below 1 TiB, so the memory map counts
+/// ours, the driver's and the title's together; this tells the title's own.
+/// shortcut: what the title reserves and commits later piece by piece is
+/// counted at each commit; memory it commits by other routes (`VirtualAlloc`
+/// itself, which is not ours) is not counted.
+mod ledger {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_XMEM_LEDGER").is_some_and(|v| v == "1"))
+    }
+
+    type Caller = [usize; 3];
+
+    #[derive(Default)]
+    struct Book {
+        /// Committed blocks: address → (caller, bytes).
+        blocks: BTreeMap<usize, (Caller, usize)>,
+        /// By caller: bytes held, bytes held at the last report, commits, frees.
+        by: HashMap<Caller, [i64; 4]>,
+        commits: u64,
+        frees: u64,
+        unknown_frees: u64,
+        last: Option<Instant>,
+        reports: u64,
+    }
+
+    static BOOK: Mutex<Option<Book>> = Mutex::new(None);
+    static REPORTING: AtomicU64 = AtomicU64::new(0);
+
+    fn caller() -> Caller {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        let mut frames = [std::ptr::null_mut(); 6];
+        // SAFETY: a buffer of that many frames.
+        let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        // Ours first (this, `committed`, the export); the title's after them.
+        let ours = own_module();
+        let mut out = [0usize; 3];
+        let title = frames[..n].iter().map(|&f| f as usize).filter(|&f| module_base(f) != ours);
+        for (slot, f) in out.iter_mut().zip(title) {
+            *slot = f;
+        }
+        out
+    }
+
+    fn module_base(at: usize) -> usize {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        let mut module = std::ptr::null_mut();
+        // SAFETY: an address, read only to find its module.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                at as *const u16,
+                &mut module,
+            )
+        };
+        if ok == 0 { 0 } else { module as usize }
+    }
+
+    fn own_module() -> usize {
+        static OWN: OnceLock<usize> = OnceLock::new();
+        *OWN.get_or_init(|| module_base(own_module as *const () as usize))
+    }
+
+    fn name(at: usize) -> String {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+        if at == 0 {
+            return "-".into();
+        }
+        let base = module_base(at);
+        if base == 0 {
+            return format!("{at:#x}");
+        }
+        let mut path = [0u16; 260];
+        // SAFETY: a module handle and a buffer of that length.
+        let n = unsafe { GetModuleFileNameW(base as _, path.as_mut_ptr(), path.len() as u32) } as usize;
+        let full = String::from_utf16_lossy(&path[..n]);
+        let file = full.rsplit(['\\', '/']).next().unwrap_or("?");
+        format!("{file}+{:#x}", at - base)
+    }
+
+    fn with(f: impl FnOnce(&mut Book)) {
+        let mut guard = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+        f(guard.get_or_insert_with(Default::default));
+    }
+
+    /// The title committed `size` bytes at `at`.
+    pub(super) fn committed(at: usize, size: usize) {
+        let who = caller();
+        with(|b| {
+            b.commits += 1;
+            if let Some((old_who, old)) = b.blocks.insert(at, (who, size)) {
+                // Committed again over itself: the earlier one is gone.
+                b.by.entry(old_who).or_default()[0] -= old as i64;
+            }
+            let e = b.by.entry(who).or_default();
+            e[0] += size as i64;
+            e[2] += 1;
+        });
+        report();
+    }
+
+    /// The end of the reservation that begins at `at` (its regions that
+    /// have `at` as their allocation base), asked before it is freed.
+    pub(super) fn reservation_end(at: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut end = at;
+        loop {
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a query of our own address space into a sized record.
+            let n = unsafe { VirtualQuery(end as *const _, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if n == 0 || m.AllocationBase as usize != at || m.RegionSize == 0 {
+                return end;
+            }
+            end = m.BaseAddress as usize + m.RegionSize;
+        }
+    }
+
+    /// The title freed `[at, end)`: released a reservation, or decommitted
+    /// part of one.
+    pub(super) fn freed(at: usize, end: usize) {
+        with(|b| {
+            b.frees += 1;
+            let mut changed = false;
+            // A block that begins before `at` and reaches into the range.
+            if let Some((&a, &(who, bytes))) = b.blocks.range(..at).next_back()
+                && a + bytes > at
+            {
+                let less = (a + bytes).min(end) - at;
+                b.blocks.insert(a, (who, bytes - less));
+                let e = b.by.entry(who).or_default();
+                e[0] -= less as i64;
+                e[3] += 1;
+                changed = true;
+            }
+            let inside: Vec<(usize, Caller, usize)> =
+                b.blocks.range(at..end.max(at + 1)).map(|(&a, &(who, bytes))| (a, who, bytes)).collect();
+            for (a, who, bytes) in inside {
+                let less = bytes.min(end.saturating_sub(a));
+                if less == bytes {
+                    b.blocks.remove(&a);
+                } else {
+                    b.blocks.remove(&a);
+                    b.blocks.insert(end, (who, bytes - less));
+                }
+                let e = b.by.entry(who).or_default();
+                e[0] -= less as i64;
+                e[3] += 1;
+                changed = true;
+            }
+            if !changed {
+                b.unknown_frees += 1;
+            }
+        });
+    }
+
+    fn report() {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let now = START.get_or_init(Instant::now).elapsed().as_secs();
+        let due = REPORTING.load(Relaxed);
+        if now < due || REPORTING.compare_exchange(due, now + 5, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        // Taken out under the lock, named after it (naming asks the loader).
+        let (total, n, commits, frees, unknown, rows, reports) = {
+            let mut guard = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(b) = guard.as_mut() else { return };
+            b.last = Some(Instant::now());
+            b.reports += 1;
+            let total: i64 = b.by.values().map(|e| e[0]).sum();
+            let mut rows: Vec<(Caller, [i64; 4])> = b.by.iter().map(|(&k, &v)| (k, v)).collect();
+            for e in b.by.values_mut() {
+                e[1] = e[0];
+            }
+            rows.sort_by_key(|(_, e)| std::cmp::Reverse((e[0] - e[1]).max(0) * 4 + e[0]));
+            rows.truncate(10);
+            (total, b.blocks.len(), b.commits, b.frees, b.unknown_frees, rows, b.reports)
+        };
+        tracing::info!(
+            held_mb = total >> 20,
+            blocks = n,
+            commits,
+            frees,
+            unknown_frees = unknown,
+            report = reports,
+            "the title's memory by XMemVirtualAlloc (VICTORY_XMEM_LEDGER), the callers that grew the most or hold the most below"
+        );
+        for (who, e) in rows {
+            tracing::info!(
+                held_mb = e[0] >> 20,
+                grew_mb = (e[0] - e[1]) >> 20,
+                commits = e[2],
+                frees = e[3],
+                at = %format!("{} < {} < {}", name(who[0]), name(who[1]), name(who[2])),
+                "the title's memory, by caller"
+            );
+        }
     }
 }

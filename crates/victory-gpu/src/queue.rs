@@ -1004,6 +1004,9 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
+        crate::capture::args::flush(frame);
+        crate::capture::bufs::flush(frame);
+        crate::capture::vram_trace();
         if crate::capture::listed(frame) {
             before_sync();
             crate::capture::dump_targets(frame);
@@ -1382,7 +1385,7 @@ mod tests {
 
     #[test]
     fn a_pair_of_timestamps_shows_the_load_it_is_given() {
-        let (start, end) = (0xd0419_6698, 0xd0419_6690);
+        let (start, end) = (0x0000_000D_0419_6698, 0x0000_000D_0419_6690);
         assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
         assert_eq!(as_loaded(5, start, 100), 1);

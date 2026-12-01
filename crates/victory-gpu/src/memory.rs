@@ -104,8 +104,30 @@ const BACK: u64 = 256 << 10;
 /// Pages taken from the faults, of one frame and in all, at most: a ray in a
 /// structure that is not right goes anywhere, and 2,048 a frame took all the
 /// pages there are in the first seconds (run light-4).
+/// `VICTORY_MEMORY_FAULTS=<per frame>,<in all>` sets both: with the
+/// structure builder on Wine (run 210401, 2026-11-30) shaders touched 2,000
+/// to 3,000 pages a frame that had no copy, all of them the title's, the
+/// whole of `FAULTS_ALL` was taken within seconds, and every page after it
+/// read 0 for the rest of the run, while 7,254 of the 49,152 pages there
+/// can be were held.
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+fn fault_limits() -> (usize, usize) {
+    static SET: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let asked = std::env::var("VICTORY_MEMORY_FAULTS").ok();
+        let mut parts = asked.as_deref().unwrap_or("").split(',').map(|v| v.trim().parse::<usize>().ok());
+        let set = match (parts.next().flatten(), parts.next().flatten()) {
+            (Some(frame), Some(all)) if frame > 0 && all > 0 => (frame, all),
+            _ => (FAULTS, FAULTS_ALL),
+        };
+        if asked.is_some() {
+            tracing::info!(per_frame = set.0, in_all = set.1, "title memory by address: pages made for shaders' faults (VICTORY_MEMORY_FAULTS)");
+        }
+        set
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -203,6 +225,17 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    /// Of `micros`: asking the write watch. Of all `ready`: its whole time,
+    /// the frame's first call's (faults, looks again), making arenas; and
+    /// the calls.
+    watch_micros: u64,
+    ready_micros: u64,
+    frame_micros: u64,
+    arena_micros: u64,
+    calls: u64,
+    /// Pages turned down: not committed, committed but not watched; a few.
+    refused_why: [u64; 2],
+    refused_some: [Vec<u64>; 2],
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -287,11 +320,19 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        let committed = crate::texture::committed(at as *const u8, PAGE as usize);
+        let ours = committed && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
+            // Why: not committed (no memory there), or committed but not
+            // watched (the title's physical-page views, which may be real
+            // memory a shader reads); a few of each named in the line.
+            let kind = usize::from(committed);
+            self.stats.refused_why[kind] += 1;
+            if self.stats.refused_some[kind].len() < 6 {
+                self.stats.refused_some[kind].push(page * PAGE);
+            }
         }
         ours
     }
@@ -509,6 +550,7 @@ impl Memory {
         }
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        self.stats.watch_micros += started.elapsed().as_micros() as u64;
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -675,8 +717,9 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
+        let (per_frame, in_all) = fault_limits();
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made < per_frame && self.faulted < in_all && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
@@ -696,6 +739,7 @@ impl Memory {
                 frame = self.frame,
                 pages = pages.len(),
                 made,
+                faulted_in_all = self.faulted,
                 held = self.pages.len(),
                 ?some,
                 "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
@@ -765,7 +809,9 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; per frame {:.0} calls taking {:.2} ms in all \
+             (the frame's first {:.2}, arenas made {:.2}, bringing pages up {:.2} of it asking the write watch {:.2}); \
+             pages turned down since the last line: {} not committed (some {:x?}), {} committed but not watched (some {:x?})",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -787,7 +833,17 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            s.calls as f64 / frames,
+            s.ready_micros as f64 / 1000.0 / frames,
+            s.frame_micros as f64 / 1000.0 / frames,
+            s.arena_micros as f64 / 1000.0 / frames,
+            s.micros as f64 / 1000.0 / frames,
+            s.watch_micros as f64 / 1000.0 / frames,
+            s.refused_why[0],
+            s.refused_some[0],
+            s.refused_why[1],
+            s.refused_some[1]
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -849,6 +905,15 @@ fn close(entry: *mut u32, n: usize, offset: u64) {
 
 /// The offset first: a shader that sees the number sees it too.
 fn fill(entry: *mut u32, n: usize, offset: u64) {
+    // The ray-tracing node test reads a node's 16-byte quarters as such
+    // (`victory_shader::emit` `bvh_node_words`): a page on less than 16
+    // bytes in its copy would read the wrong bytes there.
+    if offset % 16 != 0 {
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            tracing::warn!(offset, "a page of title memory lies on less than 16 bytes in its copy");
+        }
+    }
     // SAFETY: an entry of the directory, under the mutex.
     unsafe {
         entry.add(1).write_volatile(offset as u32);
@@ -908,6 +973,8 @@ pub(crate) fn ready(
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    let entered = std::time::Instant::now();
+    m.stats.calls += 1;
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
@@ -917,7 +984,18 @@ pub(crate) fn ready(
         m.report();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
+        m.stats.frame_micros += entered.elapsed().as_micros() as u64;
     }
+    // Its whole time, wherever it returns.
+    struct Timed(*mut u64, std::time::Instant);
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            // SAFETY: a field of the memory held under the mutex, which
+            // outlives this guard (dropped first, declared after it).
+            unsafe { *self.0 += self.1.elapsed().as_micros() as u64 };
+        }
+    }
+    let _timed = Timed(&raw mut m.stats.ready_micros, entered);
     #[cfg(feature = "diagnostics")]
     if use_ != Use::Reads {
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
@@ -926,7 +1004,9 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
+    let arenas = std::time::Instant::now();
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    m.stats.arena_micros += arenas.elapsed().as_micros() as u64;
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.

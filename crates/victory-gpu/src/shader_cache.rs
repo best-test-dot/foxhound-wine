@@ -58,6 +58,8 @@ fn build() -> [u8; 32] {
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
         bytes.extend_from_slice(&limit.to_le_bytes());
+        // (So is the limit of walks through ray-tracing structures.)
+        bytes.extend_from_slice(&victory_shader::emit::walk_limit().to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a wave64 program:
@@ -80,6 +82,15 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            // The water's two switches pick the form too: a cache made with
+            // them otherwise served its translations to a run without, and
+            // the other way.
+            "VICTORY_LOOPS_WAVE",
+            "VICTORY_LDS_FIRST_INIT",
+            // What a program that traces rays does with a NaN it stores.
+            "VICTORY_RAY_NAN",
+            // Whether accesses to title memory go once per copy.
+            "VICTORY_MEMORY_WATERFALL",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

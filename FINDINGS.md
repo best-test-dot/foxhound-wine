@@ -183,19 +183,67 @@ notes is 10–30 against the estimate's 0.01–0.1, and blue.
   output translation removes the face of a character that *had* one, which proves the vertex offsets
   matter, but the graph itself computes correctly.
 
+## The 3.7 GB the layer could not find
+
+For a day the process held ~15.4 GB of the card's 16.3 GB while vkd3d counted only ~11.7 GB, and the
+card's reported budget fell from 15.7 GB to 11.9 GB as the run went on. Pipelines, command allocators,
+the texture pool, card buffer copies, the draws themselves, descriptor heaps and memory holes were each
+ruled out by measurement.
+
+**It was the shader translator.** A program that reads its own code through `s_getpc_b64` had its
+constant table embedded into a per-thread (Private in SPIR-V) array, taken from the *lowest* byte read
+to the end of the code. When the address went through a `phi`, the offset hid in the dynamic part, the
+table was taken to start at 0, and **the whole 17–18 KB of code** went into that array. The driver
+allocates Private memory for **every thread on the card** (~116,000) when the pipeline is made — 16 KB a
+thread is 1.4 GB — and it is not `VkDeviceMemory`, so vkd3d never counts it, and it is never given back.
+
+Two programs did it: `smh_gen_130:CS_InterpolateStrands` (hair) and
+`scattering_transmittance_system:CS_ReconstructRaymarchClassifiedFull`. Measured in a warm process:
+**1,586 and 1,670 MiB → 56 and 52 MiB** after the fix; all 2,725 early pipelines went from 1,910 MiB to
+348 MiB. In the game the gap fell from 3.7 GB to ~1.5 GB and the card's budget rose to 14.2 GB; the
+rest was immediately taken by textures, which is the point.
+
+**If you see this again** (a budget that shrinks as the card fills, and `nvidia-smi` ahead of vkd3d):
+look at what the translator puts into Private arrays, not at the resources. `victory-shader`'s
+`code_table` example lists every program that reads its own code and where its table starts.
+
+## Texture streaming
+
+The layer's queue is not the bottleneck (only ~150 slots due, 8 frames old, 22–33 MB a frame used of the
+48 ms / 60 MB allowed). The title fills a texture's memory **after** the upload, and the layer notices
+only at its next look; the looks were at fixed frames (4, 12, 40, 120, 400), so a texture whose fill
+landed just after a look waited up to 400 frames.
+
+`VICTORY_RECHECK_FRAMES` with a denser schedule (12 looks: 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 120,
+150) is now the default: measured over comparable runs, **2.3× fewer textures stayed late**, the worst
+case fell from **563 frames to 213**, and the texture pass got *cheaper* (3.4 → 2.0 ms a frame).
+
+## The write guards
+
+`VICTORY_STORE_BESIDE=1 VICTORY_GUARD_HOT=50` does a store that faults where it faulted instead of
+opening the block and continuing behind it. Measured on AC over two runs at matched draw counts, the
+guards cost **1.5–2.5× less** (23 vs 61 ms a frame, 42 vs 71, 48 vs 110) for **+0.6 to +1.9 fps**, and
+it did not add "changed after its upload" warnings or change the textures. Worth turning on; not the
+default until it has run through several long sessions without a new fault.
+
+**Careful when reading the log:** the guards are the `guards N X ms` field on the
+`waits for the write trackers' locks` line. `ranges held N X ms` on the same line is a different
+counter, and comparing that one makes the switch look useless.
+
 ## Still open
 
-- **The card's budget shrinks as the run goes on.** vkd3d reports 15.7 GB at the start and 11.9 GB
-  later, while `nvidia-smi` shows the process holding 15.4 GB of 16.3. Some 3.8 GB is held outside
-  vkd3d's accounting — driver pipeline caches are the leading candidate. When the card fills, new
-  textures wait, which is what makes streaming look slow.
-- **CPU-bound frames.** A frame is ~60 ms: 31–42 ms preparing in the layer (17–25 ms of it copying
-  the title's memory into the card's copies) and 16–23 ms on the card. Both have to come down for
-  30 fps.
-- **Ray tracing.** The title's RT passes are left out and replaced by an estimate; the BVH builder
-  costs about 40 ms of card time a frame on a stronger card than this one. Not a switch away.
-- **A rare `device removed` (`0x887A0005`)** and occasional hangs on a loading screen (all threads
-  in `futex_wait`, card idle, frames still ticking) — a handful over two days, cause not found.
+- **CPU-bound frames.** A frame is ~45–60 ms: 27–35 ms preparing in the layer (the copies of the title's
+  memory are the largest single item, then the write watch) and 16–23 ms on the card. Both have to come
+  down for a steady 30 fps.
+- **Ray tracing.** The builder does run with enough free RAM (800–1,300 dispatches a frame), but the
+  traced shaders ask for 2,000–3,000 title pages a frame that have no copy, and the layer made at most
+  128 a frame and 2,048 a run: past that every page reads 0, the structures have holes, the rays wander
+  and a frame takes 5 s. `VICTORY_MEMORY_FAULTS=<per frame>,<total>` lifts the cap; with `512,20000`
+  the frame rate went from 0.2 to 6.6 fps. The builder's own CPU cost (~550 ms) is what limits it now.
+  Memory plus builder costs ~4.6 GB of RAM more than a run without it.
+- **An `Xid 32` at game start** (the card faults, the run dies with `device removed`, a retry works):
+  18 of 123 starts since 28 Nov, none of 17 on 27 Nov, with the same driver throughout, and it happens
+  on builds from before any of the recent work.
 - **A new build's first cutscene can be black** while its pipelines are made (the vkd3d shader cache
   is per configuration); the second scene is fine and later runs are fine.
 

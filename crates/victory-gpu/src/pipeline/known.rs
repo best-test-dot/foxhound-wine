@@ -61,7 +61,9 @@ fn book() -> Option<&'static Mutex<Book>> {
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| drop(shaders.insert(hash))),
+            walk_shaders(&dir, |_, hash, _, _| {
+                shaders.insert(hash);
+            }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
@@ -224,7 +226,9 @@ pub fn use_translations(dir: PathBuf) {
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
@@ -240,14 +244,238 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
+    let keep: Option<u64> = std::env::var("VICTORY_WARM_KEEP").ok().and_then(|v| v.trim().parse().ok());
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
+        let pipeline = parse(entry, &mut read).and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()));
+        let made = pipeline.is_some();
+        // `VICTORY_WARM_KEEP=<seconds>` (a measurement): the pipelines made
+        // are kept, and the process stays that long after the last, so that
+        // the card's memory they hold can be read from outside.
+        if keep.is_some() {
+            std::mem::forget(pipeline);
+        }
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+    }
+    if let Some(seconds) = keep {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+    }
+    vram_probe();
+}
+
+/// `VICTORY_VRAM_PROBE=1` (a measurement, in `victory warm --these`): a
+/// gigabyte of each kind of buffer the layer makes, in small and in large
+/// pieces, held for some seconds each, with what the host counts of the
+/// card's memory and of the PC's shared with it logged before and while
+/// they are held: beside what the system says the process holds
+/// (`nvidia-smi`, sampled outside) it shows which kind takes the card's
+/// memory without being counted as such.
+fn vram_probe() {
+    if std::env::var_os("VICTORY_VRAM_PROBE").is_none() {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let say = |what: &str| {
+        if let Some([own, shared]) = host.video_memory_groups() {
+            tracing::info!(what, budget_mb = own[0] >> 20, use_mb = own[1] >> 20, shared_use_mb = shared[1] >> 20, "vram probe");
+        }
+    };
+    let pause = |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds));
+    let touch = |data: *mut u8, size: u64| {
+        if !data.is_null() {
+            for at in (0..size).step_by(4096) {
+                // SAFETY: inside the mapping just made.
+                unsafe { data.add(at as usize).write_volatile(1) };
+            }
+        }
+    };
+    say("start");
+    pause(4);
+    // Descriptor heaps the shaders see, of the title's size and smaller.
+    if std::env::var_os("VICTORY_VRAM_PROBE_HEAPS").is_some() {
+        for (count, how_many) in [(1_245_184u32, 1usize), (1_000_000, 1), (65_536, 16), (1_245_184, 2)] {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            };
+            let mut held: Vec<ID3D12DescriptorHeap> = Vec::new();
+            for _ in 0..how_many {
+                // SAFETY: plain creation.
+                if let Ok(h) = unsafe { host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) } {
+                    held.push(h);
+                }
+            }
+            say(&format!("heaps: holding {} view heaps of {count} slots", held.len()));
+            pause(6);
+            say("heaps: still holding");
+            drop(held);
+            pause(4);
+            say("heaps: after");
+        }
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 2048, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+        // SAFETY: plain creation.
+        let held: Vec<ID3D12DescriptorHeap> = (0..64).filter_map(|_| unsafe { host.device.CreateDescriptorHeap(&desc).ok() }).collect();
+        say(&format!("heaps: holding {} sampler heaps of 2048", held.len()));
+        pause(6);
+        say("heaps: still holding");
+        drop(held);
+        return;
+    }
+    // Whether memory let go piece by piece comes back to the card: of many
+    // small buffers, then of small textures, every second one is released.
+    if std::env::var_os("VICTORY_VRAM_PROBE_HOLES").is_some() {
+        for (kind, piece, count) in [("card", 64u64 << 10, 16384usize), ("card", 256 << 10, 4096), ("card", 1 << 20, 1024), ("card", 4 << 20, 256), ("texture", 0, 4000)] {
+            let mut held: Vec<Option<ID3D12Resource>> = Vec::new();
+            for _ in 0..count {
+                let made = if kind == "card" {
+                    host.uav_buffer(piece)
+                } else {
+                    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 256,
+                        Height: 256,
+                        DepthOrArraySize: 1,
+                        MipLevels: 9,
+                        Format: DXGI_FORMAT_BC7_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    };
+                    let mut made: Option<ID3D12Resource> = None;
+                    // SAFETY: plain creation.
+                    let _ = unsafe {
+                        host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                    };
+                    made
+                };
+                held.push(made);
+            }
+            say(&format!("holes: holding {count} x {} KiB of {kind}", piece >> 10));
+            pause(5);
+            for (i, h) in held.iter_mut().enumerate() {
+                if i % 2 == 1 {
+                    *h = None;
+                }
+            }
+            pause(5);
+            say(&format!("holes: every second released, {kind} {} KiB", piece >> 10));
+            pause(5);
+            for (i, h) in held.iter_mut().enumerate() {
+                if i % 16 != 0 {
+                    *h = None;
+                }
+            }
+            pause(5);
+            say(&format!("holes: all but every sixteenth released, {kind} {} KiB", piece >> 10));
+            pause(5);
+            drop(held);
+            pause(4);
+            say(&format!("holes: after {kind} {} KiB", piece >> 10));
+        }
+        return;
+    }
+    // Textures: (what, width, height, levels, slices, format, flags, how many).
+    let none = D3D12_RESOURCE_FLAG_NONE;
+    let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let written = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let textures: [(&str, u64, u32, u16, u16, DXGI_FORMAT, D3D12_RESOURCE_FLAGS, usize); 9] = [
+        ("4000 sampled 256x256 BC7 with levels", 256, 256, 9, 1, DXGI_FORMAT_BC7_UNORM, none, 4000),
+        ("1000 sampled 1024x1024 BC7 with levels", 1024, 1024, 11, 1, DXGI_FORMAT_BC7_UNORM, none, 1000),
+        ("120 targets 1920x1080 rgba16f", 1920, 1080, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, target, 120),
+        ("240 targets 1920x1080 rgba8", 1920, 1080, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, target, 240),
+        ("120 written 1920x1080 rgba16f", 1920, 1080, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, written, 120),
+        ("16 depth 2048x8192 d32", 2048, 8192, 1, 1, DXGI_FORMAT_D32_FLOAT, depth, 16),
+        ("120 depth 1920x1080 d32s8", 1920, 1080, 1, 1, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, depth, 120),
+        ("60 depth 2048x2048 d32", 2048, 2048, 1, 1, DXGI_FORMAT_D32_FLOAT, depth, 60),
+        ("40 target cubes 512 rgba16f with levels", 512, 512, 10, 6, DXGI_FORMAT_R16G16B16A16_FLOAT, target, 40),
+    ];
+    // Each kind twice: made resident, then made not resident and asked to be
+    // (as the layer makes its own: `crate::host::not_resident`).
+    let both: Vec<_> = textures.iter().map(|t| (*t, false)).chain(textures.iter().map(|t| (*t, true))).collect();
+    for ((what, width, height, levels, slices, format, flags, count), later) in both {
+        let what = if later { format!("{what}, made not resident then asked to be") } else { what.to_owned() };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: slices,
+            MipLevels: levels,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut held: Vec<ID3D12Resource> = Vec::new();
+        for _ in 0..count {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            let ok = unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        if later { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE },
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut made,
+                    )
+                    .is_ok()
+            };
+            if ok && let Some(t) = made {
+                if later {
+                    use windows::core::Interface;
+                    if let Ok(pageable) = t.cast::<ID3D12Pageable>() {
+                        // SAFETY: a live resource of the device's.
+                        let _ = unsafe { host.device.MakeResident(&[Some(pageable)]) };
+                    }
+                }
+                held.push(t);
+            }
+        }
+        say(&format!("holding {} of {what}", held.len()));
+        pause(6);
+        say(&format!("still holding {what}"));
+        drop(held);
+        pause(4);
+        say(&format!("after {what}"));
+    }
+    if std::env::var_os("VICTORY_VRAM_PROBE_BUFFERS").is_none() {
+        return;
+    }
+    for (piece, count) in [(256u64 << 10, 4096u64), (16 << 20, 64)] {
+        for kind in ["card", "shared", "upload", "card-mapped", "card-mapped-written"] {
+            let mut held: Vec<ID3D12Resource> = Vec::new();
+            for _ in 0..count {
+                let made = match kind {
+                    "card" => host.uav_buffer(piece),
+                    "shared" => host.shared_buffer_now(piece).map(|(b, d)| {
+                        touch(d, piece);
+                        b
+                    }),
+                    "upload" => host.upload_buffer(piece).map(|(b, d)| {
+                        touch(d, piece);
+                        b
+                    }),
+                    "card-mapped" => host.mapped_card_buffer(piece, false).map(|(b, _)| b),
+                    _ => host.mapped_card_buffer(piece, true).map(|(b, _)| b),
+                };
+                if let Some(b) = made {
+                    held.push(b);
+                }
+            }
+            say(&format!("holding {} x {} KiB of {kind}", held.len(), piece >> 10));
+            pause(6);
+            say(&format!("still holding {kind}"));
+            drop(held);
+            pause(4);
+            say(&format!("after {kind}"));
+        }
     }
 }
 

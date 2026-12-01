@@ -862,3 +862,295 @@ mod tests {
         assert_eq!(super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
     }
 }
+
+/// `VICTORY_CAPTURE_ARGS=1`, for the frames [`listed`]: the record each
+/// indirect mesh dispatch runs, as the host's GPU read it after the clamp
+/// (`crate::indirect::bound`), copied into a readback buffer. The frame's
+/// ops file gets a line `ARGS slot <n>` just before the execution's own
+/// line; `frame-<n>-args.txt`, written a few presents later, has
+/// `<slot> <x> <y> <z>` (the group counts; a dispatch of 0 groups draws
+/// nothing). Only records clamped one by one are noted: run with
+/// `VICTORY_INDIRECT_BATCH=0 VICTORY_INDIRECT_WINDOW=0`.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod args {
+    use super::*;
+
+    /// Records a frame's readback buffer holds.
+    const SLOTS: u64 = 1 << 15;
+    const SLOT: u64 = 16;
+    /// Presents to wait before reading a frame's buffer: its lists are
+    /// submitted in the next frame's window, and run before a later present.
+    const LAG: u64 = 4;
+
+    struct Book {
+        frame: u64,
+        buffer: ID3D12Resource,
+        used: u64,
+    }
+
+    static BOOKS: std::sync::Mutex<Vec<Book>> = std::sync::Mutex::new(Vec::new());
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_CAPTURE_ARGS"))
+    }
+
+    fn readback(device: &ID3D12Device) -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: SLOTS * SLOT,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+                .ok()?;
+        }
+        buffer
+    }
+
+    /// After a clamp into `scratch` (left readable as indirect arguments),
+    /// whose record for this execution is `bytes` bytes at `at`: copies it
+    /// out, if this frame is listed.
+    pub(crate) fn note(list: &crate::host::HostList, scratch: &ID3D12Resource, at: u64, bytes: u64) {
+        if !on() {
+            return;
+        }
+        let frame = crate::queue::presented() + 1;
+        if !listed(frame) {
+            return;
+        }
+        let Some(host) = crate::host::host() else { return };
+        let mut books = BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        if books.last().is_none_or(|b| b.frame != frame) {
+            let Some(buffer) = readback(&host.device) else { return };
+            books.push(Book { frame, buffer, used: 0 });
+        }
+        let Some(book) = books.last_mut() else { return };
+        if book.used >= SLOTS {
+            return;
+        }
+        let slot = book.used;
+        book.used += 1;
+        let len = bytes.min(SLOT);
+        let (from, to) = (
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        // SAFETY: an open list; `scratch` is in `INDIRECT_ARGUMENT` after
+        // the clamp and goes back to it; the readback buffer lives in the
+        // book until it is read, after the list has run.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(scratch, from, to)]);
+            list.list.CopyBufferRegion(&book.buffer, slot * SLOT, scratch, at, len);
+            list.list.ResourceBarrier(&[crate::host::transition(scratch, to, from)]);
+        }
+        list.keep(&book.buffer);
+        drop(books);
+        super::op(std::ptr::from_ref(list) as usize, || format!("ARGS slot {slot}"));
+    }
+
+    /// At the present of `frame`: writes out the books old enough.
+    pub(crate) fn flush(frame: u64) {
+        if !on() {
+            return;
+        }
+        let Some(folder) = folder() else { return };
+        let ripe: Vec<Book> = {
+            let mut books = BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+            let (ripe, keep) = std::mem::take(&mut *books).into_iter().partition(|b| b.frame + LAG <= frame);
+            *books = keep;
+            ripe
+        };
+        for book in ripe {
+            let mut text = String::new();
+            let mut data = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: (book.used * SLOT) as usize };
+            // SAFETY: a readback buffer the GPU wrote some presents ago.
+            unsafe {
+                if book.buffer.Map(0, Some(&range), Some(&mut data)).is_err() || data.is_null() {
+                    continue;
+                }
+                let words = std::slice::from_raw_parts(data.cast::<u32>(), (book.used * SLOT / 4) as usize);
+                for slot in 0..book.used as usize {
+                    let w = &words[slot * 4..slot * 4 + 3];
+                    text.push_str(&format!("{slot} {} {} {}\n", w[0], w[1], w[2]));
+                }
+                book.buffer.Unmap(0, None);
+            }
+            let _ = std::fs::write(folder.join(format!("frame-{}-args.txt", book.frame)), text);
+        }
+    }
+}
+
+/// `VICTORY_CAPTURE_BUFS=<hash>[,..]` (16 hex digits, or a prefix), for the
+/// frames [`listed`]: the buffers the dispatches of those compute programs
+/// read and write, by their tables and by heap index. Each dispatch gets a
+/// line `BUFS <n>` in the ops file before its own; `frame-<n>-bufs.txt`,
+/// written a few presents later, has per buffer its bytes read as floats:
+/// how many are NaN, infinite, zero or of a magnitude over 1e6, the range
+/// of the rest, and the first values. (Read from the host copy then, so a
+/// few frames newer than the dispatch: enough to tell garbage from data.)
+#[cfg(feature = "diagnostics")]
+pub(crate) mod bufs {
+    use super::*;
+
+    const LAG: u64 = 4;
+    /// Bytes read of one buffer at most.
+    const MOST: u64 = 4 << 20;
+
+    pub(crate) struct Noted {
+        pub(crate) label: String,
+        pub(crate) address: u64,
+        pub(crate) len: u64,
+    }
+
+    struct Entry {
+        frame: u64,
+        id: u64,
+        what: String,
+        buffers: Vec<Noted>,
+    }
+
+    static BOOK: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+
+    fn wanted() -> &'static [String] {
+        static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        LIST.get_or_init(|| {
+            if folder().is_none() {
+                return Vec::new();
+            }
+            std::env::var("VICTORY_CAPTURE_BUFS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
+    }
+
+    /// Whether dispatches of the program `hash` are noted in the frame
+    /// being recorded.
+    pub(crate) fn wants(hash: &str) -> bool {
+        let wanted = wanted();
+        !wanted.is_empty()
+            && wanted.iter().any(|w| hash.starts_with(w.as_str()))
+            && listed(crate::queue::presented() + 1)
+    }
+
+    /// A dispatch of `what` with these buffers.
+    pub(crate) fn note(list: usize, what: String, buffers: Vec<Noted>) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let frame = crate::queue::presented() + 1;
+        super::op(list, || format!("BUFS {id}"));
+        BOOK.lock().unwrap_or_else(|e| e.into_inner()).push(Entry { frame, id, what, buffers });
+    }
+
+    fn stats(bytes: &[u8]) -> String {
+        let (mut nan, mut inf, mut zero, mut big, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut first = Vec::new();
+        for w in bytes.chunks_exact(4) {
+            let bits = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            let v = f32::from_bits(bits);
+            n += 1;
+            if first.len() < 12 {
+                first.push(format!("{v:e}"));
+            }
+            if v.is_nan() {
+                nan += 1;
+            } else if v.is_infinite() {
+                inf += 1;
+            } else if bits << 1 == 0 {
+                zero += 1;
+            } else if v.abs() > 1e6 {
+                big += 1;
+            } else {
+                low = low.min(v);
+                high = high.max(v);
+            }
+        }
+        format!("words {n} nan {nan} inf {inf} zero {zero} over1e6 {big} range {low:e}..{high:e} first [{}]", first.join(" "))
+    }
+
+    /// At the present of `frame`: writes out the dispatches old enough.
+    pub(crate) fn flush(frame: u64) {
+        if wanted().is_empty() {
+            return;
+        }
+        let Some(folder) = folder() else { return };
+        let ripe: Vec<Entry> = {
+            let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+            let (ripe, keep) = std::mem::take(&mut *book).into_iter().partition(|e| e.frame + LAG <= frame);
+            *book = keep;
+            ripe
+        };
+        let mut texts: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        for e in ripe {
+            let text = texts.entry(e.frame).or_default();
+            text.push_str(&format!("BUFS {} {}\n", e.id, e.what));
+            for b in &e.buffers {
+                let len = b.len.min(MOST) & !3;
+                let mut bytes = vec![0u8; len as usize];
+                let from = crate::shadow::find_any(b.address, len.max(1)).and_then(|s| s.peek_into(b.address, &mut bytes));
+                let line = match from {
+                    Some(from) => format!("from {from} {}", stats(&bytes)),
+                    None => "no host copy".to_owned(),
+                };
+                text.push_str(&format!("  {} at {:#x}+{:#x}: {line}\n", b.label, b.address, b.len));
+            }
+        }
+        for (frame, text) in texts {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(folder.join(format!("frame-{frame}-bufs.txt")))
+            {
+                let _ = f.write_all(text.as_bytes());
+            }
+        }
+    }
+}
+
+/// `VICTORY_VRAM_TRACE=<milliseconds>`: a thread logs, that often, what the
+/// host counts of the card's memory (budget and use) and of the PC's shared
+/// with it, with the draws run so far: to lay beside what the system says
+/// the process holds (`nvidia-smi`, sampled outside) and beside the log's
+/// other lines, and find at which step the two part.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn vram_trace() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let Some(every) = std::env::var("VICTORY_VRAM_TRACE").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v > 0)
+        else {
+            return;
+        };
+        let _ = std::thread::Builder::new().name("victory-vram-trace".into()).spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(every));
+                let Some(host) = crate::host::host() else { continue };
+                if let Some([own, shared]) = host.video_memory_groups() {
+                    tracing::info!(
+                        budget_mb = own[0] >> 20,
+                        use_mb = own[1] >> 20,
+                        shared_use_mb = shared[1] >> 20,
+                        frame = crate::queue::presented(),
+                        draws = crate::draw::drawn(),
+                        dispatches = crate::draw::dispatched(),
+                        "vram trace"
+                    );
+                }
+            }
+        });
+    });
+}

@@ -202,6 +202,19 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 }
 
 /// The hashes of the shaders `p` is made of.
+/// Its state, without making it: "made", "failed", "being made" or "left
+/// out" (diagnostics of the structure builder).
+pub(crate) fn state(p: &Pending) -> &'static str {
+    if p.left_out.is_some() {
+        return "left out";
+    }
+    match p.made.get() {
+        Some(Some(_)) => "made",
+        Some(None) => "failed",
+        None => "being made",
+    }
+}
+
 pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     hashes.join("+")
@@ -232,6 +245,27 @@ fn screen_budget() -> Duration {
         Duration::from_millis(millis)
     })
 }
+
+/// As [`wait_budget`], for compute pipelines (`VICTORY_COMPUTE_WAIT_MS`,
+/// half a second a frame; 0: like the others), each for at most [`COMPUTE_MOST`] of
+/// a run. A draw dropped while its pipeline is made is drawn a frame
+/// later; a dispatch may be one the title runs once: the title computes a
+/// head's blendshape mappings (`CS_ComputeBlendshapeMappings`) when the head
+/// is loaded, and with `VICTORY_PIPELINE_WAIT_MS=0` (the Wine launcher: no
+/// pipeline library there, every pipeline is made at its first use) heads
+/// loaded while that pipeline was made kept a table of 0xffffffff and no
+/// face skin for the rest of the run.
+fn compute_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500);
+        Duration::from_millis(millis)
+    })
+}
+
+/// The most one compute pipeline is waited for in a run: one that the host
+/// never finishes must not cost its budget in every frame.
+const COMPUTE_MOST: Duration = Duration::from_secs(6);
 
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
@@ -312,15 +346,71 @@ fn shared_budget() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    // Programs the title runs once (`VICTORY_WAIT_FOR=<hash>[,..]`, by
+    // default the one that computes a head's blendshape mappings when the
+    // head is loaded): waited for whatever the frame's budget, up to 5 s.
+    // At the world's first frame some eighty pipelines are first used at
+    // once and the frame's budget is gone before this one's turn: the heads
+    // loaded then kept an unfilled table and no face skin for the run.
+    static ONCE_RUN: OnceLock<Vec<String>> = OnceLock::new();
+    let once_run = ONCE_RUN.get_or_init(|| {
+        std::env::var("VICTORY_WAIT_FOR")
+            .unwrap_or_else(|_| "61e54e90adccaf6a".to_owned())
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    if p.shaders.iter().any(|s| once_run.iter().any(|h| s.hash.starts_with(h.as_str()))) {
+        let started = Instant::now();
+        let most = Duration::from_secs(5);
+        let (lock, done) = &DONE;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while p.made.get().is_none() {
+            let rest = most.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                break;
+            }
+            held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(held);
+        tracing::info!(
+            ms = started.elapsed().as_millis() as u64,
+            made = p.made.get().is_some(),
+            shaders = ?p.shaders,
+            "a program the title runs once was waited for (VICTORY_WAIT_FOR)"
+        );
+        return;
+    }
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let compute = !screen
+        && !compute_budget().is_zero()
+        && matches!(&p.shaders[..], [s] if s.stage == "compute");
+    // What this compute pipeline was waited for so far, by its address.
+    static WAITED: Mutex<Option<std::collections::HashMap<usize, Duration>>> = Mutex::new(None);
+    let key = std::ptr::from_ref(p) as usize;
+    let compute = compute
+        && WAITED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|w| w.get(&key))
+            .is_none_or(|w| *w < COMPUTE_MOST);
+    let budget = if screen {
+        screen_budget()
+    } else if compute {
+        compute_budget().max(wait_budget())
+    } else {
+        wait_budget()
+    };
     if budget.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    // taken by a thread waiting now); of the passes over the screen and of
+    // compute pipelines too.
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[if screen { 1 } else if compute { 2 } else { 0 }];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -348,6 +438,14 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if compute {
+        let mut all = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+        let total = all.get_or_insert_with(Default::default).entry(key).or_default();
+        *total += waited;
+        if p.made.get().is_none() && *total >= COMPUTE_MOST {
+            tracing::warn!(shaders = ?p.shaders, "a compute pipeline was not made in the time its dispatches wait for it (VICTORY_COMPUTE_WAIT_MS): they are dropped from here on until it is");
+        }
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -583,7 +681,7 @@ fn workers() -> bool {
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
-                            super::library::save(false);
+                            super::library::save_while_busy();
                         }
                     }
                 });
