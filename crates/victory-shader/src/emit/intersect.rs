@@ -400,7 +400,7 @@ impl<'a> Lower<'a> {
             // 16-byte load. The host's translation of raw loads makes one
             // vector load only of an offset it sees is a multiple of 16
             // (`(x << 4) + 16k`); anything else is read dword by dword.
-            let (byte, align) = if base.is_none() && n == 4 && node_byte % 16 == 0 {
+            let (byte, align) = if base.is_none() && n == 4 && node_byte.is_multiple_of(16) {
                 let k4 = self.s.m.i32(4);
                 let units = self.s.m.bin(c, Bin::LShr, start_byte, k4);
                 let byte = self.s.m.bin(c, Bin::Shl, units, k4);
